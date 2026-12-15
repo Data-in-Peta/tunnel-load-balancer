@@ -108,7 +108,7 @@ function NewService({ onClose, onSaved }: { onClose: () => void; onSaved: () => 
     )
   return (
     <Modal
-      title="New service"
+      title="New Service"
       onClose={onClose}
       actions={
         <>

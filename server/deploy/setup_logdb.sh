@@ -75,6 +75,15 @@ log_db:
   health_days: 30
 EOF
   echo "[INFO] added log_db to ${ETC}/server.yaml"
+elif [ -f "${ETC}/server.yaml" ]; then
+  # log_db exists (the shipped template has it with url ""): point it at this ClickHouse.
+  sed -i '/^log_db:/,/^[^ #]/{
+    s|^\(  url:\) *""|\1 '"${URL}"'|
+    s|^\(  database:\).*|\1 '"${DB}"'|
+    s|^\(  user:\).*|\1 '"${USER_NAME}"'|
+    s|^\(  password_file:\).*|\1 '"${PW_FILE}"'|
+  }' "${ETC}/server.yaml"
+  echo "[INFO] log_db in ${ETC}/server.yaml: $(sed -n '/^log_db:/,/^[^ #]/s/^  url: *//p' "${ETC}/server.yaml")"
 fi
 
 # Check the new account works.

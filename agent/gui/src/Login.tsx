@@ -192,6 +192,10 @@ export default function Login({ error: initial, onLogin }: { error?: string; onL
   return (
     <AuthLayout>
       <form className="auth-form" onSubmit={submit} onKeyDown={keys} onKeyUp={keys}>
+        <div>
+          <h1>Sign In</h1>
+          <p className="auth-sub">to the TLB Agent console</p>
+        </div>
         {error && (
           <div className="auth-error" role="alert">
             {error}

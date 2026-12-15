@@ -152,3 +152,36 @@ func (s *Server) apiAudit(w http.ResponseWriter, r *http.Request) (any, error) {
 	return ls.Audit(r.Context(), logdb.AuditFilter{Since: since, Result: q.Get("result"), Actor: q.Get("actor"),
 		Action: q.Get("action"), Limit: limit})
 }
+
+// auditSummaryMax bounds how many events one summary reads.
+const auditSummaryMax = 500000
+
+// /tlb_api/v1/audit/summary: charts and top-N lists of the audit trail for
+// the Security dashboard (the full trail is /tlb_api/v1/audit).
+func (s *Server) apiAuditSummary(w http.ResponseWriter, r *http.Request) (any, error) {
+	secs, step, err := rangeOf(r, "24h")
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().Unix()
+	since := now - int64(secs)
+	var evs []logdb.AuditEvent
+	if ls := s.logStore(); ls != nil {
+		if evs, err = ls.Audit(r.Context(), logdb.AuditFilter{Since: since, Limit: auditSummaryMax}); err != nil {
+			return nil, err
+		}
+	} else {
+		rows, err := s.st.ListAudit(r.Context(), since, auditSummaryMax)
+		if err != nil {
+			return nil, err
+		}
+		evs = make([]logdb.AuditEvent, 0, len(rows))
+		for _, e := range rows {
+			evs = append(evs, logdb.AuditEvent{ID: e.ID, TS: e.TS, Actor: e.Actor, Action: e.Action, ObjectType: e.ObjectType,
+				ObjectID: e.ObjectID, SourceIP: e.SourceIP, Result: e.Result, Detail: e.Detail})
+		}
+	}
+	sum := logdb.SummarizeAudit(evs, since, now, int64(max(step, 60)), 10)
+	sum.Truncated = len(evs) >= auditSummaryMax
+	return sum, nil
+}

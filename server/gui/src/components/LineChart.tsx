@@ -1,6 +1,7 @@
 // Organization: Data in Peta
 // Author: Arpana Shrivastva
 
+import { maxOf } from '../api'
 import { useEffect, useMemo, useRef, useState } from 'react'
 
 // A small time-series line chart: one y-axis, 2px lines, recessive grid,
@@ -60,7 +61,7 @@ export function LineChart({ title, times, series, format, height = 200, integer,
     return series.map((s) => times.map((_, i) => (acc[i] += s.values[i] ?? 0)))
   }, [series, times, stacked])
   const max = useMemo(() => {
-    const m = niceMax(Math.max(0, ...tops.flat()))
+    const m = niceMax(maxOf(tops.flat()))
     return integer ? Math.max(4, Math.ceil(m / 4) * 4) : m
   }, [tops, integer])
   const x = (i: number) => PAD.l + (n <= 1 ? 0 : (i / (n - 1)) * (W - PAD.l - PAD.r))

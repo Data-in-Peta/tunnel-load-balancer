@@ -1,0 +1,208 @@
+/*
+ * Organization: Data in Peta
+ * Author: Arpana Shrivastva
+ */
+/* Header page search (shared by the Data in Peta GUIs). Each product maps the
+   --ps-* variables onto its own theme tokens; the field sits left of the page
+   name. */
+.psearch {
+  --_text: var(--ps-text, var(--text, #1f2937));
+  --_muted: var(--ps-muted, var(--muted, #6b7280));
+  --_line: var(--ps-line, var(--line, #d1d5db));
+  --_panel: var(--ps-panel, var(--panel, #ffffff));
+  --_accent: var(--ps-accent, var(--accent, #2563eb));
+  --_accent-soft: var(--ps-accent-soft, rgba(37, 99, 235, 0.12));
+  position: relative;
+  flex: 0 0 auto;
+  width: var(--ps-width, clamp(180px, 20vw, 320px));
+  font-size: 13px;
+  line-height: 1.4;
+  text-align: left;
+}
+.psearch-field {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: var(--ps-height, 32px);
+  padding: 0 8px 0 10px;
+  border: 1px solid var(--ps-field-border, var(--_line));
+  border-radius: var(--ps-radius, 8px);
+  background: var(--ps-field-bg, var(--_panel));
+  box-sizing: border-box;
+  transition: border-color 0.12s, box-shadow 0.12s;
+}
+.psearch-field:focus-within {
+  border-color: var(--_accent);
+  box-shadow: 0 0 0 3px var(--_accent-soft);
+}
+.psearch-ico {
+  flex: none;
+  color: var(--ps-field-muted, var(--_muted));
+}
+.psearch-field:focus-within .psearch-ico {
+  color: var(--_accent);
+}
+.psearch-input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: 0 !important;
+  outline: 0 !important;
+  box-shadow: none !important;
+  padding: 0 !important;
+  margin: 0;
+  background: transparent !important;
+  color: var(--ps-field-text, var(--_text));
+  font: inherit;
+  font-size: 13px;
+}
+.psearch-input::placeholder {
+  color: var(--ps-field-muted, var(--_muted));
+  opacity: 1;
+}
+.psearch-input::-webkit-search-cancel-button {
+  cursor: pointer;
+}
+.psearch-kbd {
+  flex: none;
+  padding: 1px 5px;
+  border: 1px solid var(--ps-field-border, var(--_line));
+  border-radius: 4px;
+  background: transparent;
+  box-shadow: none;
+  font: 600 10px/1.4 inherit;
+  color: var(--ps-field-muted, var(--_muted));
+  white-space: nowrap;
+}
+@media (max-width: 1100px) {
+  .psearch-kbd {
+    display: none;
+  }
+}
+
+.psearch-pop {
+  position: absolute;
+  z-index: 2000;
+  top: calc(100% + 6px);
+  left: 0;
+  width: max(100%, min(520px, 92vw));
+  max-height: min(70vh, 540px);
+  overflow-y: auto;
+  padding: 8px 6px;
+  border: 1px solid var(--_line);
+  border-radius: 10px;
+  background: var(--_panel);
+  color: var(--_text);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.22);
+}
+.psearch-head {
+  padding: 6px 10px 4px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--_text);
+}
+.psearch-sep {
+  height: 1px;
+  margin: 6px 10px;
+  background: var(--_line);
+}
+.psearch-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.psearch-item.is-active {
+  background: var(--_accent-soft);
+}
+.psearch-item-ico {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  margin-top: 1px;
+  border-radius: 50%;
+  background: var(--_accent-soft);
+  color: var(--_accent);
+  font-size: 14px;
+}
+.psearch-item-ico svg {
+  width: 15px;
+  height: 15px;
+}
+.psearch-item-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+}
+.psearch-item-title {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  column-gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--_text);
+}
+.psearch-item-trail,
+.psearch-item-desc,
+.psearch-item-kw,
+.psearch-empty,
+.psearch-note {
+  color: var(--_muted);
+}
+.psearch-item-trail {
+  font-size: 11px;
+  font-weight: 500;
+}
+.psearch-item-desc {
+  font-size: 12px;
+  line-height: 1.35;
+}
+.psearch-item-kw {
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.psearch-item mark {
+  padding: 0;
+  background: var(--_accent-soft);
+  color: inherit;
+  font-weight: 700;
+  border-radius: 2px;
+}
+.psearch-empty {
+  padding: 10px 12px;
+  font-size: 12px;
+}
+.psearch-empty code {
+  font-size: 11px;
+}
+.psearch-note {
+  padding: 2px 10px 6px;
+  font-size: 11px;
+}
+
+/* TunnelLB: the title row sits on the page background (design.css tokens). */
+.topbar .psearch {
+  --ps-line: var(--border);
+  --ps-field-border: var(--border-strong);
+  --ps-accent-soft: var(--accent-soft);
+  --ps-height: 36px;
+  --ps-radius: var(--radius-sm, 9px);
+}
+.topbar-lead {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-width: 0;
+}
+.topbar-lead > div:last-child {
+  min-width: 0;
+}

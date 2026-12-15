@@ -28,7 +28,10 @@ done
 
 id tunnellb >/dev/null 2>&1 || useradd --system --home-dir "${DATA}" --shell /usr/sbin/nologin tunnellb
 install -d -m 0755 "${DEST}" "${DEST}/rollback"
-install -d -m 0750 -o root -g tunnellb "${ETC}"
+# /etc/tunnellb is shared by the server and the agent on one host: the
+# directory stays root-owned and readable; each file has its own owner/mode.
+install -d -m 0755 -o root -g root "${ETC}"
+chgrp root "${ETC}" && chmod 0755 "${ETC}"
 install -d -m 0700 -o tunnellb -g tunnellb "${DATA}"
 
 # Keep the running version for rollback.
@@ -37,9 +40,35 @@ for b in tunnellb-server tunnellb tunnellb-agent; do
   install -m 0755 "${BIN}/${b}" "${DEST}/${b}"
 done
 
+# tlb-set-gui-admin-password on the PATH (also under sudo): GUI admin password.
+SETPW="${BIN}/tlb-set-gui-admin-password"
+[ -f "${SETPW}" ] || SETPW="${HERE}/../../common/deploy/tlb-set-gui-admin-password"
+if [ -f "${SETPW}" ]; then
+  install -m 0755 "${SETPW}" "${DEST}/tlb-set-gui-admin-password"
+  ln -sfn "${DEST}/tlb-set-gui-admin-password" /usr/local/bin/tlb-set-gui-admin-password
+fi
+
 if [ ! -f "${ETC}/server.yaml" ]; then
   install -m 0640 -o root -g tunnellb "${HERE}/server.yaml" "${ETC}/server.yaml"
-  echo "[INFO] wrote ${ETC}/server.yaml - set public_names and listeners, then re-run"
+  # public_names (certificate SANs, the address agents dial): this host's
+  # global IPv4 addresses, the default-route one first, then its FQDN.
+  # Listeners, log store and the fast path are set later in the GUI.
+  dev=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}')
+  names=$( { [ -n "${dev}" ] && ip -4 -o addr show dev "${dev}" scope global;
+             ip -4 -o addr show scope global; } 2>/dev/null |
+           awk '{split($4,a,"/"); print a[1]}' | awk '!seen[$0]++')
+  fqdn=$(hostname -f 2>/dev/null || true)
+  case "${fqdn}" in *.*) names="${names}"$'\n'"${fqdn}" ;; esac
+  [ -n "${names}" ] || names=$(hostname)
+  list=$(printf '%s\n' ${names} | sed 's/^/  - /')
+  python3 - "${ETC}/server.yaml" "${list}" <<'PY'
+import re, sys
+p, lst = sys.argv[1], sys.argv[2]
+s = open(p).read()
+s = re.sub(r"(?m)^public_names:\n(?:  - .*\n)+", "public_names:\n" + lst + "\n", s, count=1)
+open(p, "w").write(s)
+PY
+  echo "[INFO] wrote ${ETC}/server.yaml (public_names: $(echo ${names} | tr '\n' ' '))"
 fi
 
 # Larger UDP buffers for QUIC throughput (quic-go recommends >= 7.5 MB) and

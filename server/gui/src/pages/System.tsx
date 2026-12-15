@@ -1,9 +1,10 @@
 // Organization: Data in Peta
 // Author: Arpana Shrivastva
 
-import { useState } from 'react'
-import { bytes, dur, post, type Status } from '../api'
+import { useMemo, useState } from 'react'
+import { ago, bytes, dur, post, type Status } from '../api'
 import { LineChart } from '../components/LineChart'
+import { EncryptionPanel, type CryptoInfo } from './FastPath'
 import { Badge, Empty, PageHead, RangeSelect, Stat, useAction, useCan, usePoll } from '../components/ui'
 
 interface LogDB {
@@ -19,6 +20,7 @@ interface LogDB {
 }
 
 interface Sys {
+  crypto?: CryptoInfo
   go_goroutines?: number
   go_heap_bytes?: number
   open_fds?: number
@@ -61,7 +63,21 @@ export default function System() {
   const [range, setRange] = useState('1h')
   const hasLog = !!sys?.logdb
   const health = usePoll<HP[]>(hasLog ? `/tlb_api/v1/health/history?range=${range}` : null, 15000).data ?? []
-  const events = usePoll<IEv[]>(hasLog ? `/tlb_api/v1/health/instances?range=${range === '15m' || range === '1h' ? '24h' : range}` : null, 30000).data ?? []
+  const evRange = range === '15m' || range === '1h' ? '24h' : range
+  const events = usePoll<IEv[]>(hasLog ? `/tlb_api/v1/health/instances?range=${evRange}` : null, 30000).data ?? []
+  // Per instance: how often it changed (flapping first) and its state now.
+  const unstable = useMemo(() => {
+    const m = new Map<string, { service: string; client: string; changes: number; downs: number; last: IEv }>()
+    for (const e of events) {
+      const k = e.service + '\u0000' + e.client
+      const x = m.get(k) ?? { service: e.service, client: e.client, changes: 0, downs: 0, last: e }
+      x.changes++
+      if (e.state !== 'healthy') x.downs++
+      if (e.ts_ms > x.last.ts_ms) x.last = e
+      m.set(k, x)
+    }
+    return [...m.values()].sort((a, b) => b.changes - a.changes || b.last.ts_ms - a.last.ts_ms)
+  }, [events])
   const admin = useCan('admin')
   const operator = useCan('operator')
   const run = useAction()
@@ -80,10 +96,10 @@ export default function System() {
       </PageHead>
       <div className="grid cols-4">
         <Stat label="Uptime" value={sys?.uptime_seconds ? dur(sys.uptime_seconds) : '—'} hint={status ? `version ${status.version}` : ''} />
-        <Stat label="CPU (this process)" value={health.length ? pct(health[health.length - 1].cpu_pct) : '—'} hint="100 % = one core" />
+        <Stat label="CPU (This Process)" value={health.length ? pct(health[health.length - 1].cpu_pct) : '—'} hint="100 % = one core" />
         <Stat label="Memory (RSS)" value={health.length ? bytes(health[health.length - 1].rss_bytes) : sys?.go_heap_bytes ? bytes(sys.go_heap_bytes) : '—'} hint={`${sys?.go_goroutines ?? '—'} goroutines`} />
         <Stat
-          label="Disk free (data dir)"
+          label="Disk Free (Data Dir)"
           value={health.length ? bytes(health[health.length - 1].disk_free_bytes) : '—'}
           hint={`load ${sys?.loadavg?.split(' ').slice(0, 3).join(' / ') ?? '—'}`}
         />
@@ -91,7 +107,7 @@ export default function System() {
 
       <div className="panel">
         <div className="between">
-          <h2 style={{ margin: 0 }}>Log store{ldb ? (ldb.mode === 'csv' ? ' (CSV files)' : ' (ClickHouse)') : ''}</h2>
+          <h2 style={{ margin: 0 }}>Log Store{ldb ? (ldb.mode === 'csv' ? ' (CSV Files)' : ' (ClickHouse)') : ''}</h2>
           {ldb ? ldb.healthy ? <Badge kind="good">writing</Badge> : <Badge kind="bad">not writable, queueing</Badge> : <Badge kind="warn">off</Badge>}
         </div>
         {ldb ? (
@@ -138,43 +154,58 @@ export default function System() {
         )}
       </div>
 
+      {sys?.crypto && <EncryptionPanel c={sys.crypto} />}
+
       {hasLog && (
         <>
           <div className="between">
-            <h2 style={{ margin: 0 }}>Server health history</h2>
+            <h2 style={{ margin: 0 }}>Server Health History</h2>
             <RangeSelect value={range} onChange={setRange} />
           </div>
           <div className="grid cols-2">
-            <LineChart title="CPU (this process)" times={times} series={[{ name: 'CPU', color: 'var(--series-1)', values: health.map((h) => h.cpu_pct) }]} format={pct} height={170} />
+            <LineChart title="CPU (This Process)" times={times} series={[{ name: 'CPU', color: 'var(--series-1)', values: health.map((h) => h.cpu_pct) }]} format={pct} height={170} />
             <LineChart title="Memory (RSS)" times={times} series={[{ name: 'RSS', color: 'var(--series-1)', values: health.map((h) => h.rss_bytes) }]} format={bytes} height={170} />
-            <LineChart title="Open file descriptors" times={times} series={[{ name: 'FDs', color: 'var(--series-1)', values: health.map((h) => h.open_fds) }]} format={count} height={170} integer />
-            <LineChart title="Host load (1 min)" times={times} series={[{ name: 'Load', color: 'var(--series-1)', values: health.map((h) => h.load1) }]} format={load} height={170} />
+            <LineChart title="Open File Descriptors" times={times} series={[{ name: 'FDs', color: 'var(--series-1)', values: health.map((h) => h.open_fds) }]} format={count} height={170} integer />
+            <LineChart title="Host Load (1 Min)" times={times} series={[{ name: 'Load', color: 'var(--series-1)', values: health.map((h) => h.load1) }]} format={load} height={170} />
           </div>
           <div className="panel table-wrap">
-            <h2>Instance health changes</h2>
+            <div className="between">
+              <h2 style={{ margin: 0 }}>Least Stable Instances</h2>
+              <span className="help">
+                last {evRange}
+                {unstable.length > 10 ? ` · top 10 of ${unstable.length}` : ''}
+              </span>
+            </div>
             <table>
               <thead>
                 <tr>
-                  <th>Time</th>
                   <th>Service</th>
                   <th>Client</th>
-                  <th>State</th>
-                  <th>Detail</th>
+                  <th>Changes</th>
+                  <th>Now</th>
+                  <th>Last change</th>
+                  <th>Last detail</th>
                 </tr>
               </thead>
               <tbody>
-                {events.slice(0, 200).map((e, i) => (
-                  <tr key={i}>
-                    <td style={{ whiteSpace: 'nowrap' }}>{new Date(e.ts_ms).toLocaleString()}</td>
-                    <td>{e.service}</td>
-                    <td>{e.client}</td>
-                    <td>{e.state === 'healthy' ? <Badge kind="good">healthy</Badge> : <Badge kind="bad">unhealthy</Badge>}</td>
-                    <td className="help">{e.detail}</td>
+                {unstable.slice(0, 10).map((x) => (
+                  <tr key={x.service + '/' + x.client}>
+                    <td>{x.service}</td>
+                    <td>{x.client}</td>
+                    <td>
+                      <b>{x.changes}</b>
+                      {x.downs > 0 && <span className="help"> · {x.downs} down</span>}
+                    </td>
+                    <td>{x.last.state === 'healthy' ? <Badge kind="good">healthy</Badge> : <Badge kind="bad">unhealthy</Badge>}</td>
+                    <td style={{ whiteSpace: 'nowrap' }} title={new Date(x.last.ts_ms).toLocaleString()}>
+                      {ago(Math.floor(x.last.ts_ms / 1000))}
+                    </td>
+                    <td className="help">{x.last.detail}</td>
                   </tr>
                 ))}
               </tbody>
             </table>
-            {events.length === 0 && <Empty>No health changes in this period.</Empty>}
+            {unstable.length === 0 && <Empty>No health changes in this period.</Empty>}
           </div>
         </>
       )}
@@ -202,7 +233,7 @@ export default function System() {
           </table>
         </div>
         <div className="panel">
-          <h2>Configuration store</h2>
+          <h2>Configuration Store</h2>
           <table>
             <tbody>
               <tr>

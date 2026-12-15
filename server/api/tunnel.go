@@ -11,12 +11,14 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/quic-go/quic-go"
 
+	"github.com/Data-in-Peta/tunnel-load-balancer/common/cryptoinfo"
 	"github.com/Data-in-Peta/tunnel-load-balancer/common/pki"
 	"github.com/Data-in-Peta/tunnel-load-balancer/common/proto"
 	"github.com/Data-in-Peta/tunnel-load-balancer/common/transport"
@@ -27,18 +29,16 @@ import (
 // for QUIC (which has no enrollment ALPN).
 func (s *Server) tunnelTLS(requireCert bool) *tls.Config {
 	c := &tls.Config{
-		MinVersion:   tls.VersionTLS13,
-		Certificates: []tls.Certificate{s.cert},
-		ClientCAs:    s.ca.Pool(),
-		NextProtos:   []string{proto.ALPNTunnel},
-		ClientAuth:   tls.RequireAndVerifyClientCert,
-		VerifyConnection: func(cs tls.ConnectionState) error {
-			if len(cs.PeerCertificates) == 0 {
-				return nil // enrollment connection
-			}
-			_, err := s.checkClientCert(cs.PeerCertificates[0])
-			return err
-		},
+		MinVersion: tls.VersionTLS13,
+		// post-quantum key exchange only (cryptoinfo.PQGroups)
+		CurvePreferences: cryptoinfo.PQGroups,
+		Certificates:     []tls.Certificate{s.cert},
+		ClientCAs:        s.ca.Pool(),
+		NextProtos:       []string{proto.ALPNTunnel},
+		ClientAuth:       tls.RequireAndVerifyClientCert,
+		// Only certificates signed by this CA get through the handshake. Whether
+		// that client is still active is checked in handleSession, which can
+		// tell the agent why it is refused (a TLS alert cannot).
 	}
 	if !requireCert {
 		c.NextProtos = []string{proto.ALPNTunnel, proto.ALPNEnroll}
@@ -188,6 +188,10 @@ func (s *Server) handleEnroll(c *tls.Conn) {
 		s.audit("agent", "client.enroll", "enrollment", "", peer, "denied", detail)
 		proto.WriteFrame(c, proto.EnrollResponse{Error: msg})
 	}
+	if req.Token == "" {
+		s.handleJoin(c, req, peer, fail)
+		return
+	}
 	id, secret, _, err := ParseToken(req.Token)
 	if err != nil {
 		fail(err.Error(), "malformed token")
@@ -232,7 +236,89 @@ func (s *Server) handleEnroll(c *tls.Conn) {
 	proto.WriteFrame(c, proto.EnrollResponse{ClientID: cl.ID, ClientName: cl.Name, Cert: string(certPEM), CA: string(s.ca.CertPEM)})
 }
 
+// handleJoin answers a token-less enrollment: a new join request, or the
+// agent asking again about one (RequestID) to collect its certificate.
+func (s *Server) handleJoin(c *tls.Conn, req proto.EnrollRequest, peer string, fail func(msg, detail string)) {
+	if s.cfg.Tunnel.DisableJoinRequests {
+		fail("this server accepts agents only with an enrollment token (Clients → Enroll)", "join request refused: disabled")
+		return
+	}
+	keyPin, err := pki.CSRKeyPin([]byte(req.CSR))
+	if err != nil {
+		fail("bad CSR: "+err.Error(), "join request: bad CSR")
+		return
+	}
+	ip, _, _ := net.SplitHostPort(peer)
+	var j *store.JoinRequest
+	if req.RequestID != "" {
+		if j, err = s.st.GetJoinRequest(req.RequestID); err != nil || j.KeyPin != keyPin {
+			proto.WriteFrame(c, proto.EnrollResponse{Error: "join request not found (forgotten on the server); ask again"})
+			return
+		}
+		s.st.TouchJoinRequest(j.ID, ip)
+	} else {
+		var created bool
+		j, created, err = s.st.UpsertJoinRequest(&store.JoinRequest{KeyPin: keyPin, CSR: req.CSR,
+			Code: pki.PairCode(s.ca.Pin(), keyPin), Hostname: trunc(req.Hostname, 64), OS: trunc(req.OS, 16),
+			Arch: trunc(req.Arch, 16), Peer: ip}, s.cfg.Tunnel.JoinMaxPending, s.cfg.Tunnel.JoinMaxPendingPerIP)
+		if err != nil {
+			fail(err.Error(), "join request: "+err.Error())
+			return
+		}
+		if created {
+			s.audit("agent", "client.join_request", "join_request", j.ID, peer, "ok", "host "+j.Hostname+" code "+j.Code)
+			s.log.Info("agent asks to join", "host", j.Hostname, "peer", peer, "code", j.Code)
+		}
+	}
+	switch j.Status {
+	case "approved":
+		cl, err := s.st.GetClient(j.ClientID)
+		if err != nil {
+			proto.WriteFrame(c, proto.EnrollResponse{Error: "the approved client was deleted; ask again"})
+			return
+		}
+		proto.WriteFrame(c, proto.EnrollResponse{ClientID: cl.ID, ClientName: cl.Name, Cert: j.Cert, CA: string(s.ca.CertPEM), RequestID: j.ID, Code: j.Code})
+	case "rejected":
+		msg := "rejected by the server administrator"
+		if j.Detail != "" {
+			msg += ": " + j.Detail
+		}
+		proto.WriteFrame(c, proto.EnrollResponse{Error: msg, RequestID: j.ID, Code: j.Code})
+	default:
+		proto.WriteFrame(c, proto.EnrollResponse{Pending: true, RequestID: j.ID, Code: j.Code})
+	}
+}
+
+func trunc(s string, n int) string {
+	if len(s) > n {
+		return s[:n]
+	}
+	return s
+}
+
 // ---- sessions ------------------------------------------------------------------------
+
+// refuseSession tells an agent whose certificate this CA signed, but whose
+// client is gone, revoked or disabled, why it cannot connect, then closes.
+func (s *Server) refuseSession(ctx context.Context, ts transport.Session, why error) {
+	defer ts.Close()
+	actx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctrl, err := ts.AcceptStream(actx)
+	cancel()
+	if err != nil {
+		return
+	}
+	ctrl.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if _, err := proto.ReadMsg(ctrl); err != nil {
+		return
+	}
+	msg := "this server no longer accepts this machine's certificate (" + why.Error() + "): use Re-enroll to ask to join again"
+	if strings.HasPrefix(why.Error(), "client ") { // disabled / pending by the administrator
+		msg = "this server refuses this machine: " + why.Error()
+	}
+	proto.WriteMsg(ctrl, proto.TypeError, proto.ErrorMsg{Code: "identity", Fatal: true, Message: msg})
+	time.Sleep(200 * time.Millisecond) // let the message leave before the close
+}
 
 func (s *Server) handleSession(ctx context.Context, ts transport.Session, cert *x509.Certificate) {
 	peer := ts.RemoteAddr().String()
@@ -240,7 +326,7 @@ func (s *Server) handleSession(ctx context.Context, ts transport.Session, cert *
 	if err != nil {
 		s.met.authFailures.Add(1)
 		s.audit("agent", "tunnel.connect", "client", cert.Subject.CommonName, peer, "denied", err.Error())
-		ts.Close()
+		s.refuseSession(ctx, ts, err)
 		return
 	}
 	actx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -290,9 +376,18 @@ func (s *Server) handleSession(ctx context.Context, ts transport.Session, cert *
 	if mode == proto.ModeNone && !plainAllowed {
 		allowed = false
 	}
+	// An agent asking for tunnel-only (none) on a client that may only
+	// encrypt keeps its tunnel, encrypted: only its plain services are
+	// refused (at registration, with the reason), not the whole session.
+	if !allowed && mode == proto.ModeNone && slices.Contains(cl.AllowedModes, proto.ModeEncrypt) {
+		mode, allowed = proto.ModeEncrypt, true
+	}
 	if !allowed {
-		proto.WriteMsg(ctrl, proto.TypeError, proto.ErrorMsg{Code: "mode", Fatal: true,
-			Message: fmt.Sprintf("data mode %q not allowed for this client (allowed: %s)", mode, strings.Join(cl.AllowedModes, ","))})
+		msg := fmt.Sprintf("data mode %q not allowed for this client (allowed: %s)", mode, strings.Join(cl.AllowedModes, ","))
+		if mode == proto.ModeNone && s.lis().PlainListen == "" {
+			msg = "data mode none needs the server's plain-data listener, which is off (server Settings > Listeners)"
+		}
+		proto.WriteMsg(ctrl, proto.TypeError, proto.ErrorMsg{Code: "mode", Fatal: true, Message: msg})
 		s.audit("agent:"+cl.Name, "tunnel.connect", "client", cl.ID, peer, "denied", "data mode "+mode)
 		ts.Close()
 		return
@@ -302,6 +397,9 @@ func (s *Server) handleSession(ctx context.Context, ts transport.Session, cert *
 		id: newSessionID(), clientID: cl.ID, clientName: cl.Name, ctrl: ts, ctrlStream: ctrl, mode: mode,
 		transport: ts.Kind(), hello: hello, peer: peer, connectedAt: time.Now(), closed: make(chan struct{}),
 		limiter: newBandwidthLimiter(cl.BandwidthBps), plainAllowed: plainAllowed,
+	}
+	if t, ok := ts.(interface{ TLS() tls.ConnectionState }); ok {
+		se.cipher, se.kex = cryptoinfo.TLSCipher(t.TLS()), cryptoinfo.KeyExchange(t.TLS())
 	}
 	se.maxStreams.Store(int64(cl.MaxStreams))
 	if se.maxStreams.Load() == 0 {
@@ -498,8 +596,29 @@ func (s *Server) applyRegistrations(se *session) []proto.RegisterItem {
 		if len(r.Endpoints) > 0 {
 			cur, _ := s.serviceEndpoints(def.ID)
 			if !sameEndpoints(r.Endpoints, cur) {
-				item.Error = fmt.Sprintf("service %s already exists with public ports %s; this agent asks for %s. "+
-					"Use the same ports, or leave the ports empty to join it.", def.Name, describeEndpoints(cur), describeEndpoints(r.Endpoints))
+				var others []string
+				grants, _ := s.st.ListGrants(def.ID, "")
+				for _, g := range grants {
+					if g.ClientID == se.clientID {
+						continue
+					}
+					name := g.ClientID
+					if c, err := s.st.GetClient(g.ClientID); err == nil {
+						name = c.Name
+					}
+					others = append(others, name)
+				}
+				if len(others) == 0 {
+					// Only this agent serves it: the new ports are a request
+					// for the administrator to move the service.
+					it, ch := s.portsRequest(se, r, def, cur)
+					changed = changed || ch
+					results = append(results, it)
+					continue
+				}
+				item.Error = fmt.Sprintf("service %s already exists on this server with public ports %s, served by %s; this agent asks for %s. "+
+					"To publish this machine's service on its own ports, give it another name (e.g. %s-%s); to serve %s as well, use the same ports or none.",
+					def.Name, describeEndpoints(cur), strings.Join(others, ", "), describeEndpoints(r.Endpoints), def.Name, se.clientName, def.Name)
 				results = append(results, item)
 				continue
 			}
@@ -525,7 +644,14 @@ func (s *Server) applyRegistrations(se *session) []proto.RegisterItem {
 			} else {
 				item.Error = "the service token does not match (it was renewed on the server, or belongs to another client or service)"
 			}
-			if prev, _ := se.denied.Swap(r.Service, item.Error); prev != item.Error {
+			if key != "" && !s.cfg.Tunnel.ManualServiceTokens {
+				// Approved: hand the agent its token over this authenticated session.
+				item.ServiceToken = proto.FormatServiceToken(r.Service, key)
+				item.Error = "service token sent to the agent"
+				if prev, _ := se.denied.Swap(r.Service, item.Error); prev != item.Error {
+					s.audit("agent:"+se.clientName, "service.token_sent", "service", def.Name, se.peer, "ok", "service token delivered to the agent")
+				}
+			} else if prev, _ := se.denied.Swap(r.Service, item.Error); prev != item.Error {
 				s.audit("agent:"+se.clientName, "service.token", "service", def.Name, se.peer, "denied", item.Error)
 			}
 			results = append(results, item)
@@ -548,7 +674,10 @@ func (s *Server) applyRegistrations(se *session) []proto.RegisterItem {
 			mode = proto.ModeEncrypt // the proxy engine carries integrity like encrypt (TLS)
 		case proto.ModeNone:
 			if !se.plainAllowed {
-				item.Error = "unencrypted data (mode none) is not allowed for this client"
+				item.Error = "unencrypted data (mode none) is not allowed for this client (server Clients > allowed modes)"
+				if s.lis().PlainListen == "" {
+					item.Error = "unencrypted data (mode none) needs the server's plain-data listener, which is off (server Settings > Listeners)"
+				}
 				results = append(results, item)
 				s.audit("agent:"+se.clientName, "service.register", "service", def.Name, se.peer, "denied", "data mode none not allowed")
 				continue
@@ -577,7 +706,7 @@ func (s *Server) applyRegistrations(se *session) []proto.RegisterItem {
 		in.labels = r.Labels
 		in.mode = mode
 		in.hmu.Unlock()
-		in.weight.Store(int64(g.Weight))
+		in.weight.Store(int64(effectiveWeight(g.Weight, r.Weight)))
 		in.maxConn.Store(int64(g.MaxConns))
 		in.drain.Store(g.Draining)
 		sv.mu.Unlock()
@@ -724,4 +853,15 @@ func atoiDefault(s string, d int) int {
 		return n
 	}
 	return d
+}
+
+// effectiveWeight is the instance weight used for load balancing: the
+// administrator's grant weight when set (1..1000), otherwise the weight the
+// agent asks for (clamped to 1..1000), otherwise 1.
+func effectiveWeight(grant, agent int) int {
+	w := grant
+	if w <= 0 {
+		w = agent
+	}
+	return max(1, min(w, 1000))
 }

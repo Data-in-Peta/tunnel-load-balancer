@@ -1,6 +1,7 @@
 // Organization: Data in Peta
 // Author: Arpana Shrivastva
 
+import { maxOf } from '../api'
 import { useState, type ReactNode } from 'react'
 
 // Dashboard widgets: KPI tile with sparkline, donut, horizontal bars and a
@@ -32,10 +33,10 @@ export function Widget({ title, sub, className, children, right }: { title: stri
 }
 
 export function Sparkline({ values, color = 'var(--series-1)' }: { values: number[]; color?: string }) {
-  if (values.length < 2) return null
+  if (values.length < 2 || values.every((v) => !v)) return <div className="spark" />
   const W = 200
   const H = 26
-  const max = Math.max(...values, 1e-9)
+  const max = Math.max(maxOf(values), 1e-9)
   const pts = values.map((v, i) => `${((i / (values.length - 1)) * W).toFixed(1)},${(H - 2 - (v / max) * (H - 4)).toFixed(1)}`)
   return (
     <div className="spark">

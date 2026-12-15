@@ -80,7 +80,12 @@ type guiSession struct {
 	mustChange bool
 	viaToken   bool
 	expires    time.Time
+	lastSeen   time.Time // last request: the session ends after GUIIdleTimeout without one
 }
+
+// GUIIdleTimeout ends an agent GUI session left without activity this long
+// (the GUI also signs out an open tab after as long without user input).
+const GUIIdleTimeout = 60 * time.Minute
 
 type guiAuth struct {
 	token    string
@@ -161,7 +166,7 @@ func (a *Agent) ServeGUI(ctx context.Context) error {
 			jsonErr(w, 429, fmt.Sprintf("too many failed sign-ins; try again in %s", wait.Round(time.Second)))
 			return
 		}
-		sess := &guiSession{csrf: randHex(16), expires: time.Now().Add(12 * time.Hour)}
+		sess := &guiSession{csrf: randHex(16), expires: time.Now().Add(12 * time.Hour), lastSeen: time.Now()}
 		if req.Token != "" {
 			if subtle.ConstantTimeCompare([]byte(req.Token), []byte(auth.token)) != 1 {
 				auth.throttle.Failed(ip, acct)
@@ -212,6 +217,11 @@ func (a *Agent) ServeGUI(ctx context.Context) error {
 		if s == nil || time.Now().After(s.expires) {
 			return nil
 		}
+		if !s.lastSeen.IsZero() && time.Since(s.lastSeen) > GUIIdleTimeout {
+			delete(auth.sessions, c.Value)
+			return nil
+		}
+		s.lastSeen = time.Now()
 		return s
 	}
 	mux.HandleFunc("GET /gui/session", func(w http.ResponseWriter, r *http.Request) {
@@ -528,7 +538,10 @@ func ResetGUIPassword(c *Config) (*guiAdmin, error) {
 	if err := os.MkdirAll(c.StateDir, 0o700); err != nil {
 		return nil, err
 	}
-	return g, writeFile(c.guiAdminPath(), b, 0o600)
+	if err := writeFile(c.guiAdminPath(), b, 0o600); err != nil {
+		return nil, err
+	}
+	return g, matchOwner(c.guiAdminPath(), c.StateDir)
 }
 
 // CheckPassword applies the password rules shared with the server GUI.
@@ -562,7 +575,10 @@ func SetGUIPassword(c *Config, pw string) error {
 		return err
 	}
 	b, _ := json.MarshalIndent(&guiAdmin{Username: "admin", Hash: string(h)}, "", "  ")
-	return writeFile(c.guiAdminPath(), b, 0o600)
+	if err := writeFile(c.guiAdminPath(), b, 0o600); err != nil {
+		return err
+	}
+	return matchOwner(c.guiAdminPath(), c.StateDir)
 }
 
 func remoteIP(r *http.Request) string {

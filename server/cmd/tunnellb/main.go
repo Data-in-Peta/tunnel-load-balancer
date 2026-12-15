@@ -14,11 +14,13 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/Data-in-Peta/tunnel-load-balancer/common/brand"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"text/tabwriter"
@@ -80,6 +82,7 @@ func main() {
 		args = args[1:]
 	}
 	if len(args) == 0 {
+		brand.Banner(os.Stderr, "tunnellb "+version)
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
 	}
@@ -87,7 +90,7 @@ func main() {
 	var err error
 	switch group {
 	case "version":
-		fmt.Println("tunnellb", version)
+		brand.Banner(os.Stdout, "tunnellb "+version+" ("+runtime.GOOS+"/"+runtime.GOARCH+")")
 	case "login":
 		err = login(rest)
 	case "logout":
@@ -138,6 +141,7 @@ func main() {
 	case "iprule":
 		err = ipruleCmd(rest)
 	default:
+		brand.Banner(os.Stderr, "tunnellb "+version)
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
 	}

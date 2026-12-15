@@ -54,6 +54,20 @@ type TunnelConfig struct {
 	Heartbeat         time.Duration `yaml:"heartbeat"`
 	ClientCertTTL     time.Duration `yaml:"client_cert_ttl"`
 	StreamOpenTimeout time.Duration `yaml:"stream_open_timeout"`
+	// DisableJoinRequests: agents must bring an enrollment token; without it
+	// (default) an agent may ask to join and an administrator approves it.
+	DisableJoinRequests bool `yaml:"disable_join_requests"`
+	// ManualServiceTokens: the administrator copies each approved service's
+	// token to the agent by hand. Default (false): the server sends it to
+	// the agent over the tunnel once the service is approved.
+	ManualServiceTokens bool `yaml:"manual_service_tokens"`
+	// JoinMaxPending bounds join requests waiting for approval (all
+	// together), JoinMaxPendingPerIP those from one source address. Many
+	// agents of one site share a NAT address, so the per-address bound
+	// must allow a whole site to ask at once. An agent refused for a full
+	// queue keeps asking.
+	JoinMaxPending      int `yaml:"join_max_pending"`
+	JoinMaxPendingPerIP int `yaml:"join_max_pending_per_ip"`
 }
 
 // GatewayConfig controls the public listeners.
@@ -113,11 +127,13 @@ func DefaultConfig() *Config {
 		LogLevel:  "info",
 		LogFormat: "json",
 		Tunnel: TunnelConfig{
-			Listen:            ":7443",
-			PlainListen:       "",
-			Heartbeat:         10 * time.Second,
-			ClientCertTTL:     30 * 24 * time.Hour,
-			StreamOpenTimeout: 10 * time.Second,
+			Listen:              ":7443",
+			PlainListen:         "",
+			Heartbeat:           10 * time.Second,
+			ClientCertTTL:       30 * 24 * time.Hour,
+			StreamOpenTimeout:   10 * time.Second,
+			JoinMaxPending:      1000,
+			JoinMaxPendingPerIP: 200,
 		},
 		Gateway: GatewayConfig{
 			ConnBurstPerIP:  50,
@@ -158,6 +174,13 @@ func LoadConfig(path string) (*Config, error) {
 	if c.Tunnel.StreamOpenTimeout <= 0 {
 		c.Tunnel.StreamOpenTimeout = 10 * time.Second
 	}
+	if c.Tunnel.JoinMaxPending <= 0 {
+		c.Tunnel.JoinMaxPending = 1000
+	}
+	if c.Tunnel.JoinMaxPendingPerIP <= 0 {
+		c.Tunnel.JoinMaxPendingPerIP = 200
+	}
+	c.Tunnel.JoinMaxPendingPerIP = min(c.Tunnel.JoinMaxPendingPerIP, c.Tunnel.JoinMaxPending)
 	if c.API.SessionTTL <= 0 {
 		c.API.SessionTTL = 12 * time.Hour
 	}

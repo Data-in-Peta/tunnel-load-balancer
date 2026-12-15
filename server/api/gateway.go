@@ -24,6 +24,7 @@ import (
 	"github.com/Data-in-Peta/tunnel-load-balancer/common/proto"
 	"github.com/Data-in-Peta/tunnel-load-balancer/common/transport"
 	"github.com/Data-in-Peta/tunnel-load-balancer/common/webguard"
+	"github.com/Data-in-Peta/tunnel-load-balancer/server/api/lb"
 	"github.com/Data-in-Peta/tunnel-load-balancer/server/api/logdb"
 	"github.com/Data-in-Peta/tunnel-load-balancer/server/api/store"
 )
@@ -460,7 +461,12 @@ func (t *tunnelRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 	case "consistent-hash":
 		key = affinityKey(def.HashKey, req)
 	case "ip-port-modulo":
-		key = req.RemoteAddr // client IP:port of the public connection
+		// source and destination IP:port of the public connection
+		local := ""
+		if a, ok := req.Context().Value(http.LocalAddrContextKey).(net.Addr); ok {
+			local = a.String()
+		}
+		key = lb.FlowKey(req.RemoteAddr, local)
 	}
 	exclude := map[string]bool{}
 	var lastErr error
@@ -645,12 +651,13 @@ func (g *gateway) admit(c net.Conn, kind string) func() {
 
 // relayTCP connects a public connection to a service through a tunnel.
 func (g *gateway) relayTCP(ctx context.Context, c net.Conn, svc, kind, sni string) {
-	g.relay(ctx, transport.ConnStream(c), c.RemoteAddr().String(), svc, kind, sni)
+	g.relay(ctx, transport.ConnStream(c), c.RemoteAddr().String(), c.LocalAddr().String(), svc, kind, sni)
 }
 
 // relay connects any byte stream (TCP connection, SSH channel) to a
-// service. remote is the public client's IP:port.
-func (g *gateway) relay(ctx context.Context, c transport.HalfCloser, remote, svc, kind, sni string) {
+// service. remote is the public client's IP:port, local the gateway's
+// IP:port that client connected to.
+func (g *gateway) relay(ctx context.Context, c transport.HalfCloser, remote, local, svc, kind, sni string) {
 	s := g.s
 	start := time.Now()
 	host, port := splitHostPort(remote)
@@ -658,7 +665,7 @@ func (g *gateway) relay(ctx context.Context, c transport.HalfCloser, remote, svc
 	ti := &txInfo{}
 	key := host
 	if sv := s.reg.service(svc); sv != nil && sv.def.Load().Algorithm == "ip-port-modulo" {
-		key = remote
+		key = lb.FlowKey(remote, local)
 	}
 	st, in, release, err := s.dial(ctx, svc, key, remote, ti)
 	if err != nil {

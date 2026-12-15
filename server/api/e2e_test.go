@@ -30,6 +30,7 @@ import (
 	"github.com/Data-in-Peta/tunnel-load-balancer/agent/api"
 	"github.com/Data-in-Peta/tunnel-load-balancer/common/proto"
 	"github.com/Data-in-Peta/tunnel-load-balancer/server/api"
+	"github.com/Data-in-Peta/tunnel-load-balancer/server/api/lb"
 	"github.com/Data-in-Peta/tunnel-load-balancer/server/api/store"
 )
 
@@ -446,9 +447,12 @@ func TestModeNotAllowed(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go agent.New(cfg, dir+"/a.yaml", e.log).Run(ctx)
-	waitFor(t, "agent refused", 10*time.Second, func() bool {
+	// tunnel-only asked, encrypt-only client: the tunnel stays up encrypted,
+	// and the agent says its unencrypted services stay unavailable
+	waitFor(t, "connected encrypted, plain refused", 10*time.Second, func() bool {
 		b, err := os.ReadFile(cfg.StatusPath())
-		return err == nil && strings.Contains(string(b), "not allowed")
+		return err == nil && strings.Contains(string(b), `"state": "connected"`) && strings.Contains(string(b), `"data_mode": "encrypt"`) &&
+			strings.Contains(string(b), "does not allow unencrypted")
 	})
 }
 
@@ -991,7 +995,7 @@ func nameServer(t *testing.T, name string) string {
 }
 
 // The server port decides the service; within it the backend is
-// (client IP + client port) % active tunnels, and a tunnel going down
+// hash(source IP:port, destination IP:port) % active tunnels, and a tunnel going down
 // shrinks the set at once.
 func TestIPPortModulo(t *testing.T) {
 	e := startServer(t)
@@ -1025,7 +1029,7 @@ func TestIPPortModulo(t *testing.T) {
 		// eligible instances are ordered by instance ID (client ID/service ID)
 		sorted := append([]string(nil), up...)
 		sort.Slice(sorted, func(i, j int) bool { return ids[sorted[i]] < ids[sorted[j]] })
-		v := uint64(127)<<24 + 1 + uint64(port)
+		v, _ := lb.IPPortHash(lb.FlowKey(fmt.Sprintf("127.0.0.1:%d", port), addr(e.tcpPort)))
 		return sorted[v%uint64(len(sorted))]
 	}
 	waitFor(t, "three tunnels healthy", 15*time.Second, func() bool {
@@ -1304,4 +1308,162 @@ func TestListenerSettings(t *testing.T) {
 		code, _ := call(newAPI, "GET", "/tlb_api/v1/settings/listeners", "")
 		return code == 200 && dial(newPlain)
 	})
+}
+
+// The agent's weight is used unless the administrator sets the grant's
+// weight (grant weight 0 = the agent's weight).
+func TestAgentWeightHint(t *testing.T) {
+	e := startServer(t)
+	svc := store.DefaultService("wsvc")
+	svc.Algorithm = "weighted-round-robin"
+	svc.HealthIntervalMS, svc.HealthRise = 500, 1
+	e.st.CreateService(svc)
+	e.st.CreateRoute(&store.Route{ServiceID: svc.ID, Listener: "tcp", Port: e.tcpPort, Enabled: true})
+	ids := map[string]string{}
+	for _, n := range []string{"heavy", "light"} {
+		c, tok := e.client(t, n, "encrypt")
+		ids[n] = c.ID
+		e.st.PutGrant(&store.Grant{ServiceID: svc.ID, ClientID: c.ID, Weight: 0, Enabled: true})
+		e.srv.Reload()
+		w := 1
+		if n == "heavy" {
+			w = 3
+		}
+		e.startAgent(t, n, tok, "tls", "encrypt", []agent.ServiceConfig{{Name: "wsvc", Target: nameServer(t, n), Weight: w}})
+	}
+	waitFor(t, "two instances", 15*time.Second, func() bool {
+		return strings.Count(apiGet(t, e, "/tlb_api/v1/instances"), `"eligible": true`) == 2
+	})
+	split := func() map[string]int {
+		got := map[string]int{}
+		for i := 0; i < 40; i++ {
+			c, err := net.Dial("tcp", addr(e.tcpPort))
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.SetDeadline(time.Now().Add(3 * time.Second))
+			l, _ := bufio.NewReader(c).ReadString('\n')
+			c.Close()
+			got[strings.TrimSpace(l)]++
+		}
+		return got
+	}
+	if got := split(); got["heavy"] != 30 || got["light"] != 10 {
+		t.Fatalf("agent weights 3:1 gave %v, want 30/10", got)
+	}
+	// the administrator overrides: both weight 1
+	e.st.PutGrant(&store.Grant{ServiceID: svc.ID, ClientID: ids["heavy"], Weight: 1, Enabled: true})
+	e.srv.Reload()
+	waitFor(t, "override applied", 10*time.Second, func() bool {
+		return strings.Count(apiGet(t, e, "/tlb_api/v1/instances"), `"weight": 3`) == 0
+	})
+	if got := split(); got["heavy"] != 20 || got["light"] != 20 {
+		t.Fatalf("grant weight 1 override gave %v, want 20/20", got)
+	}
+}
+
+// Settings > Load balancing: the default algorithm of new services, and
+// switching every service at once.
+func TestDefaultAlgorithmSetting(t *testing.T) {
+	e := startServer(t)
+	code, body := apiDo(t, e, "GET", "/tlb_api/v1/settings/lb", "")
+	if code != 200 || !strings.Contains(body, `"default_algorithm": "ip-port-modulo"`) {
+		t.Fatalf("built-in default: %d %s", code, body)
+	}
+	if code, body := apiDo(t, e, "POST", "/tlb_api/v1/services", `{"name":"a1","protocol":"http"}`); code != 200 || !strings.Contains(body, `"algorithm": "ip-port-modulo"`) {
+		t.Fatalf("new http service: %d %s", code, body)
+	}
+	if code, body := apiDo(t, e, "PUT", "/tlb_api/v1/settings/lb", `{"default_algorithm":"bogus"}`); code != 400 {
+		t.Fatalf("bogus algorithm: %d %s", code, body)
+	}
+	if code, body := apiDo(t, e, "PUT", "/tlb_api/v1/settings/lb", `{"default_algorithm":"round-robin"}`); code != 200 {
+		t.Fatalf("set default: %d %s", code, body)
+	}
+	if code, body := apiDo(t, e, "POST", "/tlb_api/v1/services", `{"name":"a2"}`); code != 200 || !strings.Contains(body, `"algorithm": "round-robin"`) {
+		t.Fatalf("new service after the change: %d %s", code, body)
+	}
+	code, body = apiDo(t, e, "POST", "/tlb_api/v1/settings/lb/apply", `{"algorithm":"least-connections"}`)
+	if code != 200 || !strings.Contains(body, `"changed": 2`) {
+		t.Fatalf("apply to all: %d %s", code, body)
+	}
+	for _, n := range []string{"a1", "a2"} {
+		if v, err := e.st.GetService(n); err != nil || v.Algorithm != "least-connections" {
+			t.Fatalf("%s after apply: %+v %v", n, v, err)
+		}
+	}
+}
+
+// The encryption profile chosen per server at registration decides the
+// key exchange of the tunnel (QUIC and TLS); both ends report what was
+// negotiated, the cipher and how it is accelerated.
+func TestSecurityProfiles(t *testing.T) {
+	e := startServer(t)
+	for _, c := range []struct {
+		name, transport, profile, wantKEX string
+	}{
+		{"fast-quic", "quic", "", "X25519MLKEM768"},
+		{"fast-tls", "tls", "fast", "X25519MLKEM768"},
+		{"pq-quic", "quic", "pq1024", "SecP384r1MLKEM1024"},
+		{"pq-tls", "tls", "pq1024", "SecP384r1MLKEM1024"},
+	} {
+		_, tok := e.client(t, c.name, "encrypt")
+		dir := t.TempDir()
+		cfg := &agent.Config{Servers: []agent.ServerConfig{{Name: agent.DefaultServer, Address: e.cfg.Tunnel.Listen, Security: c.profile}},
+			Transport: c.transport, DataMode: "encrypt", StateDir: dir}
+		if _, err := e.enroll(cfg, tok); err != nil {
+			t.Fatalf("%s enroll: %v", c.name, err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		go agent.New(cfg, dir+"/agent.yaml", e.log.With("agent", c.name)).Run(ctx)
+		waitFor(t, c.name+" agent reports "+c.wantKEX, 15*time.Second, func() bool {
+			b, _ := os.ReadFile(cfg.StatusPath())
+			return strings.Contains(string(b), `"key_exchange": "`+c.wantKEX+`"`) && strings.Contains(string(b), `"cipher": "`)
+		})
+		waitFor(t, c.name+" server reports "+c.wantKEX, 10*time.Second, func() bool {
+			body := apiGet(t, e, "/tlb_api/v1/tunnels")
+			return strings.Contains(body, `"client_name": "`+c.name+`"`) && strings.Contains(body, `"key_exchange": "`+c.wantKEX+`"`)
+		})
+		cancel()
+	}
+	// profile none (tunnel only) on an agent whose own default is encrypt:
+	// the session is tunnel-only and a service without its own setting
+	// runs over the plain data connection
+	svc := store.DefaultService("plainsvc")
+	svc.HealthIntervalMS, svc.HealthRise = 500, 1
+	e.st.CreateService(svc)
+	cl, tok := e.client(t, "tunnel-only", "encrypt", "none")
+	e.st.PutGrant(&store.Grant{ServiceID: svc.ID, ClientID: cl.ID, Enabled: true})
+	e.srv.Reload()
+	dir := t.TempDir()
+	cfg := &agent.Config{Servers: []agent.ServerConfig{{Name: agent.DefaultServer, Address: e.cfg.Tunnel.Listen, Security: "none"}},
+		Transport: "tls", DataMode: "encrypt", StateDir: dir, Services: []agent.ServiceConfig{{Name: "plainsvc", Target: echoServer(t)}}}
+	if _, err := e.enroll(cfg, tok); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go agent.New(cfg, dir+"/agent.yaml", e.log.With("agent", "tunnel-only")).Run(ctx)
+	waitFor(t, "tunnel-only service runs plain", 15*time.Second, func() bool {
+		b, _ := os.ReadFile(cfg.StatusPath())
+		return strings.Contains(string(b), `"plainsvc": "accepted (none)"`) && strings.Contains(string(b), `"plain_data": true`) &&
+			strings.Contains(string(b), `"security": "none"`)
+	})
+	waitFor(t, "server sees a tunnel-only session", 10*time.Second, func() bool {
+		body := apiGet(t, e, "/tlb_api/v1/tunnels")
+		i := strings.Index(body, `"client_name": "tunnel-only"`)
+		return i >= 0 && strings.Contains(body[i:min(len(body), i+900)], `"data_mode": "none"`)
+	})
+	// server/agent communication is post-quantum only: a client offering
+	// only classical key exchange (X25519) is refused on the tunnel port
+	conn, err := tls.Dial("tcp", e.cfg.Tunnel.Listen, &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.X25519}, NextProtos: []string{proto.ALPNEnroll}})
+	if err == nil {
+		conn.Close()
+		t.Fatal("classical-only key exchange was accepted on the tunnel port")
+	}
+	// AES-256-GCM needs IPsec/ESP: refused with the reason
+	bad := &agent.Config{Servers: []agent.ServerConfig{{Name: "x", Address: "127.0.0.1:1", Security: "pq1024-aes256"}}, StateDir: t.TempDir()}
+	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "IPsec/ESP") {
+		t.Fatalf("pq1024-aes256 on a QUIC/TLS tunnel: %v", err)
+	}
 }

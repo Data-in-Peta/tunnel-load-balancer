@@ -216,6 +216,29 @@ var migrations = []string{
 	`ALTER TABLE grants ADD COLUMN psk TEXT NOT NULL DEFAULT '';
 	ALTER TABLE grants ADD COLUMN psk_at INTEGER NOT NULL DEFAULT 0;
 	UPDATE grants SET psk = lower(hex(randomblob(32))), psk_at = CAST(strftime('%s','now') AS INTEGER) WHERE psk = '';`,
+	// 5: agents ask to join without a token; an administrator approves.
+	`CREATE TABLE join_requests (
+		id TEXT PRIMARY KEY,
+		key_pin TEXT NOT NULL UNIQUE,
+		csr TEXT NOT NULL,
+		code TEXT NOT NULL,
+		hostname TEXT NOT NULL DEFAULT '',
+		os TEXT NOT NULL DEFAULT '',
+		arch TEXT NOT NULL DEFAULT '',
+		peer TEXT NOT NULL DEFAULT '',
+		status TEXT NOT NULL DEFAULT 'pending',
+		client_id TEXT NOT NULL DEFAULT '',
+		cert TEXT NOT NULL DEFAULT '',
+		detail TEXT NOT NULL DEFAULT '',
+		decided_by TEXT NOT NULL DEFAULT '',
+		decided_at INTEGER NOT NULL DEFAULT 0,
+		created_at INTEGER NOT NULL,
+		seen_at INTEGER NOT NULL
+	);`,
+	// 6: grant weight 0 = the agent's weight. Until now every grant was
+	// created with 1 and the agent's weight was ignored, so a 1 never
+	// overrode anything: hand those to the agents.
+	`UPDATE grants SET weight = 0 WHERE weight = 1;`,
 }
 
 func (s *Store) migrate() error {
@@ -376,7 +399,9 @@ func (s *Store) CreateClient(c *Client) error {
 		c.Status = "pending"
 	}
 	if len(c.AllowedModes) == 0 {
-		c.AllowedModes = []string{"encrypt"}
+		// agents default to tunnel-only (no encryption): allow it, an
+		// administrator can restrict a client to encrypt
+		c.AllowedModes = []string{"encrypt", "none"}
 	}
 	if c.Tags == nil {
 		c.Tags = map[string]string{}
@@ -696,10 +721,12 @@ func (s *Store) DeleteService(id string) error {
 type Grant struct {
 	ServiceID string `json:"service_id"`
 	ClientID  string `json:"client_id"`
-	Weight    int    `json:"weight"`
-	MaxConns  int    `json:"max_conns"`
-	Enabled   bool   `json:"enabled"`
-	Draining  bool   `json:"draining"`
+	// Weight 1..1000 is set by the administrator; 0 means "use the weight
+	// the agent asks for" (agent service setting weight, default 1).
+	Weight   int  `json:"weight"`
+	MaxConns int  `json:"max_conns"`
+	Enabled  bool `json:"enabled"`
+	Draining bool `json:"draining"`
 	// TokenAt is when the grant's service token was created (the key
 	// itself is never listed).
 	TokenAt int64 `json:"token_created_at"`
@@ -707,8 +734,8 @@ type Grant struct {
 
 // PutGrant inserts or updates a grant.
 func (s *Store) PutGrant(g *Grant) error {
-	if g.Weight < 1 {
-		g.Weight = 1
+	if g.Weight < 0 {
+		g.Weight = 0
 	}
 	_, err := s.db.Exec(`INSERT INTO grants(service_id,client_id,weight,max_conns,enabled,draining,psk,psk_at)
 		VALUES(?,?,?,?,?,?,lower(hex(randomblob(32))),CAST(strftime('%s','now') AS INTEGER))
@@ -1088,7 +1115,7 @@ func (s *Store) Audit(e AuditEvent) error {
 
 // ListAudit returns events since a time, newest first.
 func (s *Store) ListAudit(ctx context.Context, since int64, limit int) ([]*AuditEvent, error) {
-	if limit <= 0 || limit > 10000 {
+	if limit <= 0 || limit > 500000 {
 		limit = 1000
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT id,ts,actor,action,object_type,object_id,source_ip,result,detail

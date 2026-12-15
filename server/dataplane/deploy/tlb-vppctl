@@ -1,0 +1,5 @@
+#!/bin/sh
+# Organization: Data in Peta
+# Author: Arpana Shrivastva
+# tlb-vppctl - vppctl for TunnelLB's VPP instance (its own CLI socket).
+exec /usr/local/lib/dip/tunnellb/vpp/bin/vppctl -s /run/tunnellb-dataplane/cli.sock "$@"

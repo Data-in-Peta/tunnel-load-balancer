@@ -4,12 +4,11 @@
 import { useEffect, useState } from 'react'
 import { post, put, when } from '../api'
 import { Badge, Confirm, PageHead, useAction, useCan, usePoll, useToast } from '../components/ui'
+import { FastPathPanel } from './FastPath'
 
 interface Listeners {
   tunnel_listen: string
   plain_listen: string
-  http_listen: string
-  https_listen: string
   api_listen: string
 }
 
@@ -31,12 +30,10 @@ interface ListenerSettings {
   server_restart_available: boolean
 }
 
-const FIELDS: { key: keyof Listeners; label: string; help: string; optional?: boolean; comp: Comp['name'] }[] = [
-  { key: 'tunnel_listen', label: 'Tunnel (agents)', help: 'Agents connect here, TLS over TCP and QUIC over UDP on the same port.', comp: 'tunnel' },
-  { key: 'plain_listen', label: 'Plain data', help: 'Unencrypted data connections for services in mode "none". Empty turns it off.', optional: true, comp: 'tunnel' },
-  { key: 'http_listen', label: 'Public HTTP', help: 'Shared by all HTTP routes. Empty turns it off.', optional: true, comp: 'gateway' },
-  { key: 'https_listen', label: 'Public HTTPS', help: 'Shared by all HTTPS routes. Empty turns it off.', optional: true, comp: 'gateway' },
-  { key: 'api_listen', label: 'GUI and API', help: 'This web GUI and the management API (HTTPS).', comp: 'api' }
+const FIELDS: { key: keyof Listeners; label: string; title: string; optional?: boolean }[] = [
+  { key: 'tunnel_listen', label: 'Tunnel (agents)', title: 'TLS/TCP and QUIC/UDP on the same port, e.g. :7443' },
+  { key: 'plain_listen', label: 'Plain data', title: 'Unencrypted data for services in mode none; empty = off', optional: true },
+  { key: 'api_listen', label: 'GUI and API', title: 'This GUI and the management API (HTTPS). Changing it moves this page.' }
 ]
 
 const COMP_LABEL: Record<Comp['name'], string> = { tunnel: 'Tunnel listeners', gateway: 'Public gateway (HTTP / HTTPS)', api: 'GUI and API' }
@@ -94,7 +91,7 @@ export default function Settings() {
 
   return (
     <div className="stack">
-      <PageHead title="Settings" sub="Where the server listens. Saved values override /etc/tunnellb/server.yaml." />
+      <PageHead title="Settings" />
       {moving && <div className="notice">The GUI is moving to {moving} …</div>}
 
       <div className="panel stack">
@@ -102,35 +99,31 @@ export default function Settings() {
           <h2 style={{ margin: 0 }}>Listeners</h2>
           {data.overridden ? <Badge kind="info">set from the GUI</Badge> : <Badge kind="neutral">from server.yaml</Badge>}
         </div>
-        <div className="form">
+        <div className="form cols-3">
           {FIELDS.map((f) => (
-            <label key={f.key} className={f.key === 'api_listen' ? 'full' : ''}>
+            <label key={f.key} title={f.title}>
               {f.label}
               <input
                 className="mono"
-                value={v[f.key]}
+                value={v[f.key] ?? ''}
                 placeholder={f.optional ? 'off' : ':PORT'}
                 onChange={(e) => setV({ ...v, [f.key]: e.target.value.trim() })}
               />
-              <span className="help">
-                {f.help} File value: <code>{data.file[f.key] || 'off'}</code>
-              </span>
+              {(data.file[f.key] ?? '') !== (v[f.key] ?? '') && <span className="help">server.yaml: {data.file[f.key] || 'off'}</span>}
             </label>
           ))}
         </div>
-        <p className="help" style={{ margin: 0 }}>
-          Use <code>:PORT</code> or <code>0.0.0.0:PORT</code> for all addresses, or <code>IP:PORT</code> for one. Ports below 1024 are allowed.
-          Changing the GUI port moves this page; open the new port in your firewall first.
-        </p>
         <div className="row end">
           {data.overridden && (
             <button onClick={() => run(() => post('/tlb_api/v1/settings/listeners/reset'), 'Back to server.yaml values', () => (setV(null), reload()))}>
               Reset to server.yaml
             </button>
           )}
-          <button onClick={() => setV(data.listeners)} disabled={!dirty}>
-            Undo changes
-          </button>
+          {dirty && (
+            <button className="ghost" onClick={() => setV(data.listeners)}>
+              Undo
+            </button>
+          )}
           <button className="primary" onClick={save} disabled={!dirty}>
             Save
           </button>
@@ -185,12 +178,13 @@ export default function Settings() {
             </tbody>
           </table>
         </div>
-        {!data.server_restart_available && (
-          <p className="help">The whole-server restart is available when the server runs as the systemd service.</p>
-        )}
       </div>
 
+      <LBPanel />
+
       <LogStorePanel />
+
+      <FastPathPanel />
 
       {confirm && (
         <Confirm
@@ -199,6 +193,101 @@ export default function Settings() {
           text={warnings[confirm]}
           onYes={() => restart(confirm)}
           onClose={() => setConfirm(null)}
+        />
+      )}
+    </div>
+  )
+}
+
+// ---- load balancing ------------------------------------------------------------------
+
+interface LBSettings {
+  default_algorithm: string
+  builtin_default: string
+  algorithms: string[]
+  services: number
+  services_by_algorithm: Record<string, number>
+  changed?: number
+}
+
+const ALGO_TEXT: Record<string, string> = {
+  'ip-port-modulo': 'per connection: hash of source and destination IP:port; one browser connection stays on one instance',
+  'round-robin': 'per request / connection, in turn: every HTTP request goes to the next instance',
+  'weighted-round-robin': 'in turn, by instance weight',
+  'least-connections': 'the instance with the fewest active connections',
+  'weighted-least-connections': 'fewest active connections relative to weight',
+  'consistent-hash': 'sticky by source IP, header or cookie',
+  random: 'a random instance',
+  p2c: 'the better of two random instances'
+}
+
+function LBPanel() {
+  const run = useAction()
+  const toast = useToast()
+  const { data, reload } = usePoll<LBSettings>('/tlb_api/v1/settings/lb', 30000)
+  const [algo, setAlgo] = useState('')
+  const [confirm, setConfirm] = useState(false)
+  useEffect(() => {
+    if (data && !algo) setAlgo(data.default_algorithm)
+  }, [data, algo])
+  if (!data) return null
+  const others = data.services - (data.services_by_algorithm[algo] ?? 0)
+  return (
+    <div className="panel stack">
+      <div className="panel-head">
+        <div>
+          <h2>Load Balancing</h2>
+          <span className="sub">
+            {Object.entries(data.services_by_algorithm)
+              .sort((a, b) => b[1] - a[1])
+              .map(([k, n]) => `${n} × ${k}`)
+              .join(' · ') || 'no services yet'}
+          </span>
+        </div>
+      </div>
+      <div className="form">
+        <label title="New services (from agent requests and the API) get this algorithm; each service can still be changed on its own page">
+          Default for new services
+          <select value={algo} title={ALGO_TEXT[algo] ?? ''} onChange={(e) => setAlgo(e.target.value)}>
+            {data.algorithms.map((a) => (
+              <option key={a} value={a}>
+                {a}
+                {a === data.builtin_default ? ' (built-in default)' : ''}
+              </option>
+            ))}
+          </select>
+        </label>
+        <div className="help" style={{ alignSelf: 'end', paddingBottom: 9 }}>
+          {ALGO_TEXT[algo] ?? ''}
+        </div>
+      </div>
+      <div className="row end">
+        <button disabled={!data.services || others === 0} onClick={() => setConfirm(true)} title="Switch every existing service to the selected algorithm">
+          Apply to all {data.services} services
+        </button>
+        <button
+          className="primary"
+          disabled={algo === data.default_algorithm}
+          onClick={() => run(() => put('/tlb_api/v1/settings/lb', { default_algorithm: algo }), `New services use ${algo}`, reload)}
+        >
+          Save default
+        </button>
+      </div>
+      {confirm && (
+        <Confirm
+          title="Apply To All Services"
+          text={`Switch ${others} service${others === 1 ? '' : 's'} to ${algo}? Services already using it are left as they are.`}
+          onYes={() =>
+            run(
+              async () => {
+                const r = await post<LBSettings>('/tlb_api/v1/settings/lb/apply', { algorithm: algo })
+                toast(`${r.changed ?? 0} services now use ${algo}`)
+              },
+              undefined,
+              reload
+            )
+          }
+          onClose={() => setConfirm(false)}
         />
       )}
     </div>
@@ -241,8 +330,8 @@ interface LogStoreView {
 }
 
 const MODES: { id: LogStore['mode']; title: string; text: string }[] = [
-  { id: 'clickhouse', title: 'ClickHouse', text: 'Fast queries over long periods; needs a ClickHouse server (local or remote).' },
-  { id: 'csv', title: 'CSV files', text: 'No database needed: one file per day and table on this server. Good for small installations.' }
+  { id: 'clickhouse', title: 'ClickHouse', text: 'local or remote server' },
+  { id: 'csv', title: 'CSV files', text: 'on this server' }
 ]
 
 function LogStorePanel() {
@@ -270,12 +359,9 @@ function LogStorePanel() {
   return (
     <div className="panel stack">
       <div className="between">
-        <h2 style={{ margin: 0 }}>Log data store</h2>
+        <h2 style={{ margin: 0 }}>Log Data Store</h2>
         {data.overridden ? <Badge kind="info">set from the GUI</Badge> : <Badge kind="neutral">from server.yaml</Badge>}
       </div>
-      <p className="help" style={{ margin: 0 }}>
-        Where transactions, the audit trail and server health are recorded. Configuration always stays in the server database.
-      </p>
       {st && (
         <div className="row" style={{ gap: 8 }}>
           <span className="help">In use:</span>
@@ -306,7 +392,6 @@ function LogStorePanel() {
             <label className="full">
               ClickHouse URL
               <input className="mono" value={v.url} onChange={(e) => set('url', e.target.value)} placeholder="http://127.0.0.1:8123" />
-              <span className="help">HTTP interface of ClickHouse. Use https:// for a remote server.</span>
             </label>
             <label>
               Database
@@ -330,18 +415,15 @@ function LogStorePanel() {
               Password file (alternative)
               <input className="mono" value={v.password_file} onChange={(e) => set('password_file', e.target.value)} placeholder="/etc/tunnellb/logdb.password" />
             </label>
-            <span className="help full">
-              The database and tables are created on first use; the user needs CREATE, INSERT and SELECT on the database
-              (<code>server/deploy/setup_logdb.sh</code> creates such a user).
-            </span>
           </>
         ) : (
           <label className="full">
             CSV folder
             <input className="mono" value={v.dir} onChange={(e) => set('dir', e.target.value)} placeholder="/var/lib/tunnellb/logs" />
-            <span className="help">Absolute path on the server, writable by the tunnellb user. One file per table and day.</span>
           </label>
         )}
+      </div>
+      <div className="form cols-3">
         <label>
           Keep transactions (days)
           <input value={v.transactions_days} onChange={num('transactions_days')} inputMode="numeric" />
@@ -356,14 +438,13 @@ function LogStorePanel() {
         </label>
       </div>
       {test && (test.ok ? <div className="notice">The connection works; the tables are ready.</div> : <div className="error">{test.error}</div>)}
-      <p className="help" style={{ margin: 0 }}>
-        Switching takes effect at once, without a restart. Records already written stay in the previous store; they are not copied.
-      </p>
       <div className="row end">
         {data.overridden && <button onClick={() => setConfirm('reset')}>Reset to server.yaml</button>}
-        <button onClick={() => (setV({ ...data.settings, password: '' }), setTest(null))} disabled={!changed}>
-          Undo changes
-        </button>
+        {changed && (
+          <button className="ghost" onClick={() => (setV({ ...data.settings, password: '' }), setTest(null))}>
+            Undo
+          </button>
+        )}
         <button onClick={runTest}>Test</button>
         <button className="primary" onClick={() => setConfirm('save')} disabled={!changed}>
           Save and switch

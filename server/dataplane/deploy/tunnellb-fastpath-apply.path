@@ -1,0 +1,12 @@
+# Organization: Data in Peta
+# Author: Arpana Shrivastva
+[Unit]
+Description=Apply TunnelLB fast-path settings saved in the server or agent GUI
+
+[Path]
+PathChanged=/var/lib/tunnellb/fastpath/settings.json
+PathChanged=/var/lib/tunnellb-agent/fastpath/settings.json
+Unit=tunnellb-fastpath-apply.service
+
+[Install]
+WantedBy=multi-user.target

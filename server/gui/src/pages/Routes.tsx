@@ -4,9 +4,12 @@
 import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { del, enc, patch, post, type Protocol, type Route, type Service } from '../api'
-import { Badge, Confirm, Empty, IconBtn, Modal, PageHead, useAction, useCan, usePoll } from '../components/ui'
+import { Badge, Confirm, CopyAddr, Empty, IconBtn, Modal, PageHead, useAction, useCan, usePoll } from '../components/ui'
 
-export const host = () => location.hostname
+let publicHost = ''
+/** setPublicHost: the server's public name (status public_host), used for the addresses users reach. */
+export const setPublicHost = (h: string) => (publicHost = h)
+export const host = () => publicHost || location.hostname
 
 /** How users reach an endpoint. */
 export function endpointLink(r: { listener: string; port: number }, svc?: string) {
@@ -21,6 +24,11 @@ export function endpointLink(r: { listener: string; port: number }, svc?: string
     default:
       return `${h}:${r.port}`
   }
+}
+
+/** The URL to open an endpoint in a browser (http/https only). */
+export function endpointHref(r: { listener: string; port: number }): string | undefined {
+  return r.listener === 'http' || r.listener === 'https' ? endpointLink(r) : undefined
 }
 
 export function PortState({ r }: { r: Route }) {
@@ -51,7 +59,7 @@ export default function RoutesPage() {
 
   return (
     <div className="stack">
-      <PageHead title="Public ports" sub="Every service endpoint has its own public port; the port decides the service.">
+      <PageHead title="Public Ports">
         {admin && (
           <button className="primary" onClick={() => setAdding(true)} disabled={services.length === 0}>
             Add public port
@@ -84,7 +92,9 @@ export default function RoutesPage() {
                   {r.listener === 'ssh' && <div className="help">jump host with gateway login</div>}
                 </td>
                 <td>{r.service}</td>
-                <td className="mono small-text">{endpointLink(r, r.service)}</td>
+                <td>
+                  <CopyAddr value={endpointLink(r, r.service)} href={endpointHref(r)} />
+                </td>
                 <td>
                   <PortState r={r} />
                 </td>
@@ -101,11 +111,7 @@ export default function RoutesPage() {
                   <div className="row-icons">
                     <IconBtn icon="view" label={`View service ${r.service}`} onClick={() => nav(`/services/${r.service_id}`)} />
                     {admin && <IconBtn icon="edit" label={`Edit port ${r.port}`} onClick={() => setEditing(r)} />}
-                    {admin && (
-                      <button className="small danger" onClick={() => setDeleting(r)}>
-                        Delete
-                      </button>
-                    )}
+                    {admin && <IconBtn icon="trash" label={`Delete port ${r.port}`} onClick={() => setDeleting(r)} />}
                   </div>
                 </td>
               </tr>

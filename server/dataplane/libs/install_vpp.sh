@@ -108,7 +108,8 @@ cmake -S src -B build-root/build-vpp-native -G Ninja \
   "${EXCLUDE_ARGS[@]}"
 
 echo "[INFO] Building VPP ${VPP_VERSION}..."
-ninja -C build-root/build-vpp-native
+# JOBS limits parallel compile jobs (VPP needs ~1 GB per job; default: ninja's).
+ninja -C build-root/build-vpp-native ${JOBS:+-j "${JOBS}"}
 ninja -C build-root/build-vpp-native install
 
 # ---- verify ---------------------------------------------------------------

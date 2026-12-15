@@ -1,0 +1,9 @@
+# Organization: Data in Peta
+# Author: Arpana Shrivastva
+[Unit]
+Description=Apply TunnelLB fast-path settings (root helper)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/dip/tunnellb/tunnellb-fastpath apply
+TimeoutStartSec=300

@@ -67,10 +67,16 @@ Who does what:
 
 Requirements: a Linux host (x86-64 or arm64) with a public IP, systemd.
 
+From the offline bundle: `tar xzf tlb-server-<version>-linux-amd64.tar.gz`
+(or `tlb-server-full-…`, which adds the fast path, §2.1), then
+`sudo ./install.sh` inside it. Nothing has to be edited: on a first install
+`public_names` (the certificate names agents dial) is filled with the host's
+IPv4 addresses, the default-route one first, and its DNS name; listeners, the
+log store and the fast path are set in the GUI under **Settings**. From a
+source checkout:
+
 ```sh
-make build                                   # or use released binaries in bin/
-sudo server/deploy/install_server.sh         # first run writes /etc/tunnellb/server.yaml
-sudo $EDITOR /etc/tunnellb/server.yaml       # set public_names (IP and DNS name), listeners
+make build                                   # or build/offline_build.sh for bundles
 sudo server/deploy/install_server.sh         # installs, creates the database and CA, starts the service
 ```
 
@@ -102,6 +108,22 @@ administrators only (see §10), and the public ports of your services.
 The certificate is issued by the server's own CA, so browsers warn until you
 trust `/var/lib/tunnellb/pki/ca.crt`.
 
+**Sessions.** Both GUIs (server and agent) sign you out after 60 minutes
+without mouse, keyboard or touch activity; a closed or sleeping tab's session
+ends after 60 minutes without requests. Sign out any time with the button
+next to your user name. CLI and API tokens keep their own lifetime.
+
+**Set the GUI admin password from the shell** (server or agent host, as root):
+
+```sh
+sudo tlb-set-gui-admin-password            # asks which GUI if both are installed, then the password twice
+sudo tlb-set-gui-admin-password --default  # back to 12345678 (change at next sign-in)
+```
+
+`--server` / `--agent` pick one GUI; `TLB_GUI_PASSWORD` gives the password
+without a prompt. On Windows run `tlb-set-gui-admin-password.cmd` from the
+agent folder in an elevated Command Prompt.
+
 **Command line.** On the server:
 
 ```sh
@@ -113,17 +135,58 @@ $T server status
 From another machine use `-api https://<server>:22222 -ca-pin <hex>`; the pin
 is printed by `tunnellb-server ca-pin`.
 
+### 2.1 Fast path (DPDK / VPP)
+
+The `tlb-server-full-<version>-linux-amd64` bundle (and `tlb-agent-full-…`
+for agents) also installs the fast path: DPDK (built for any x86-64 CPU), TunnelLB's
+own VPP and the `tunnellb` VPP plugin. It is installed **off**; everything
+else is done in the GUI, **Settings → Fast path** (agent GUI: **Settings**):
+
+| Setting | Meaning |
+|---|---|
+| Use the fast path | on: VPP takes the port; off: the port goes back to the kernel |
+| Port | the NIC VPP takes over. Ports DPDK has no driver for (e.g. Broadcom tg3, Realtek) or that share their IOMMU group are greyed out |
+| IP address / prefix, Gateway | prefilled from the port's current configuration |
+| RX threads | VPP worker threads, one busy-polling core each (0 = VPP's main thread polls). Core 0 stays with the OS, core 1 is VPP's main thread |
+| RX queues | receive queues on the port, spread over the RX threads (NIC limit shown) |
+
+**Host services keep working.** The port's address moves to a kernel tap
+interface `tlb-pub` (VPP linux-cp) with the same MAC and IP. VPP answers ARP
+and ping itself and hands everything else for the host to the tap, so SSH,
+this GUI, the tunnel listeners and the public service ports stay reachable on
+the same IP.
+
+**Safety.** Applying it pauses traffic on that port for a few seconds. If VPP
+does not come up, the helper switches the fast path off again, gives the
+port back to its kernel driver and the network manager restores it; the
+reason is shown in the panel. Keep a second way in (another port or a
+console) when you first switch it on.
+
+How it works: the server/agent only saves the choice
+(`<data dir>/fastpath/settings.json`); `tunnellb-fastpath-apply.path` runs the
+root helper `tunnellb-fastpath`, which checks it, writes
+`/etc/tunnellb/dataplane.conf` and starts or stops `tunnellb-dataplane`
+(binds the NIC to vfio-pci, runs VPP, creates the tap). Status:
+`/var/lib/tunnellb-dataplane/status.json`; VPP CLI:
+`sudo /usr/local/bin/dip/tunnellb/tlb-vppctl show lcp`.
+
 ---
 
 ## 3. Install an agent
 
 ### Linux
 
+From the offline bundle (no internet needed on the machine):
+
 ```sh
-sudo install -m 755 tunnellb-agent /usr/local/bin/dip/tunnellb/
-sudo install -m 644 agent/deploy/systemd/tunnellb-agent.service /etc/systemd/system/
-sudo systemctl enable --now tunnellb-agent
+tar xzf tlb-agent-<version>-linux-amd64.tar.gz
+cd tlb-agent-<version>-linux-amd64 && sudo ./install.sh
 ```
+
+or from a source checkout: `sudo agent/deploy/install_agent.sh` (after
+`make build`). Both create the `tunnellb-agent` user, install the binaries
+(the previous ones go to `rollback/`), write `/etc/tunnellb/agent.yaml` only
+if it does not exist, and start the systemd service.
 
 ### Windows (elevated prompt)
 
@@ -147,15 +210,31 @@ The GUI listens on all addresses by default. Restrict it with
 The header shows the agent's **client name and client ID** (one per server;
 hover for all of them) and the connection state.
 
-### Enroll the agent with a server
+### Connect the agent to a server (no token)
 
-1. Server GUI → **Clients** → **New client** (name, platform, allowed
-   encryption modes, optional auto-approve port range) → **Enroll**. Copy the
-   enrollment token (single use, valid 30 minutes).
-2. Agent GUI → **Servers** → **Add server**: a name for this server (e.g.
-   `primary`), its address `host:7443`, and the token.
+1. Agent GUI → **Servers** → **Add server**: a name for this server (e.g.
+   `primary`) and its address `host:7443` → **Ask to join**. The agent shows
+   a **pairing code** such as `K7Q2-9MXD`.
 
-   or: `tunnellb-agent token import -server <host>:7443 -server-name primary -token tlb1.…`
+   or: `tunnellb-agent join -server <host>:7443 -server-name primary`
+2. Server GUI → **Requests** → *Agents asking to join*: check the pairing
+   code matches the one on the agent, then **Approve** (choose the client
+   name, optionally an auto-approve port range). A different code means
+   something between the two is not the real server or agent: reject it.
+3. The agent collects its certificate and connects by itself within about
+   10 seconds. That certificate is its credential from then on and renews
+   itself; nothing has to be copied.
+
+The agent trusts the server's CA the first time it asks and pins it from then
+on. A rejected agent shows the reason; **Re-enroll** asks again. To accept
+only agents with a token, set `tunnel.disable_join_requests: true` in
+`server.yaml`.
+
+**With an enrollment token instead** (no approval step, e.g. scripted
+installs): Server GUI → **Clients** → **New client** → **Enroll**, copy the
+token (single use, valid 30 minutes), and at the agent choose *I have an
+enrollment token* in Add server, or run
+`tunnellb-agent token import -server <host>:7443 -server-name primary -token tlb1.…`
 
 The agent creates its private key locally; only a certificate request leaves
 the machine. Certificates are valid 30 days and renew themselves.
@@ -305,14 +384,25 @@ like a password: hand it over through a trusted channel.
 
 | Algorithm | Picks |
 |---|---|
-| `ip-port-modulo` (default) | (client IP + client port) mod the number of healthy instances |
-| `round-robin`, `weighted-round-robin` | in turn (by weight) |
+| `ip-port-modulo` (default) | hash of (source IP:port, destination IP:port) mod the number of healthy instances: one connection always lands on the same instance, and connections spread evenly over all of them. It is per connection: a browser reuses one connection, so all its HTTP requests reach one instance |
+| `round-robin`, `weighted-round-robin` | in turn (by weight), per HTTP request even on a reused connection |
 | `least-connections`, `weighted-least-connections` | the instance with fewest active connections |
 | `consistent-hash` | by source IP, a header or a cookie (sticky sessions) |
 | `random`, `p2c` | random / best of two random choices |
 
 Also: retry budget (another instance is tried when a stream cannot open),
 slow start, per-instance and per-service connection limits.
+
+**Default for new services**: Settings → Load balancing. `ip-port-modulo`
+unless changed there; **Apply to all services** switches every existing
+service too (e.g. to `round-robin`, so that each HTTP request of a browser
+goes to the next instance).
+
+**Weight** (used by the weighted algorithms): the agent asks for one per
+service (`tunnellb-agent service set -name web -weight 3`, default 1). The
+server administrator can override it per client in Services → service →
+Clients (1..1000); 0 there means "use the agent's weight". The Instances
+table shows the weight in effect.
 
 **Health check** (Services → service → Health check): `tcp` (connect through
 the tunnel, default), `http` (path and expected status), `agent` (the agent
@@ -347,12 +437,42 @@ Each server has its own client identity, approval and service token.
 
 ---
 
-## 9. Encryption modes
+## 9. Encryption
 
-| Mode | What is protected | Use |
-|---|---|---|
-| `encrypt` (default) | control and data: TLS 1.3 / QUIC, mutually authenticated | always, unless you have a reason |
-| `none` | control still mutual TLS; **data in clear** on a separate connection bound to the session | trusted private links only; the server must allow it per client (Clients → allowed modes) and have `plain_listen` set |
+**Handshake and control channel: always post-quantum.** Server and agent
+accept only ML-KEM hybrid key exchanges (X25519 + ML-KEM-768 first, also
+P-256 + ML-KEM-768, P-384 + ML-KEM-1024, ML-KEM-1024) for the tunnel,
+enrollment and join; a peer offering only classical groups is refused.
+Identity is mutual TLS 1.3 (certificates sign with ECDSA: Go's TLS has no
+post-quantum signatures yet; signatures only matter at connect time).
+
+**Service data: no encryption by default (tunnel only)**, the lowest CPU on
+both ends. Encryption is chosen by the agent operator:
+
+| Where | Setting |
+|---|---|
+| When the agent registers with a server | Servers → Add server → **Encryption** (`tunnellb-agent join/enroll/server set -security none\|fast\|pq1024`) |
+| Per service | Services → service → **Encryption**: as the server's setting, no encryption, or encrypted |
+| Agent default (servers / services without a setting) | Settings → Connection defaults (`data_mode` in agent.yaml; new agents: `none`) |
+
+| Profile | Key exchange | Data cipher | Use |
+|---|---|---|---|
+| `none` (default) | X25519 + ML-KEM-768 (control) | none: data in clear on a separate connection bound to the session | trusted paths, lowest CPU |
+| `fast` | X25519 + ML-KEM-768 | AES-128-GCM when both CPUs have AES instructions, else ChaCha20-Poly1305 | encrypted at the lowest CPU |
+| `pq1024` | P-384 + ML-KEM-1024 (or ML-KEM-1024) | as `fast` | stronger key exchange (costs only at connect) |
+| `pq1024-aes256` | ML-KEM-1024 | AES-256-GCM | IPsec/ESP tunnels of the fast path only (planned): TLS 1.3 in Go does not let a QUIC/TLS tunnel force AES-256 |
+
+The server must allow mode `none` for the client (Clients → allowed modes;
+new clients allow `encrypt` and `none`) and have `plain_listen` set (new
+installs: `:7444`).
+
+**Hardware offload is picked per tunnel type** (System → Encryption Offload
+on the server, Diagnostics on the agent, shows what this host has):
+
+| Tunnel type | Offload |
+|---|---|
+| QUIC / TLS | CPU AES instructions (AES-NI, VAES, PCLMULQDQ; ARM AES/PMULL) through Go's crypto; no AES instructions (e.g. a VM whose hypervisor hides them) = software, ChaCha20-Poly1305 preferred. Go has no QAT driver. |
+| IPsec / ESP (fast path) | Settings → Fast path → **Crypto offload**: `auto` = an Intel QAT (VFs) or AMD CCP v5 through DPDK cryptodev (async) when present, else VPP's native engine on AES-NI / VAES; `qat`, `cpu`, `software` (OpenSSL) force one. The engine in use shows in the fast-path status. |
 
 ---
 
@@ -382,11 +502,18 @@ Server GUI → **Dashboard**:
 
 | Page | Shows |
 |---|---|
-| Overview | clients online, services, healthy backends, throughput, connected tunnels |
-| Traffic | throughput and connections over time |
-| Transactions | every public connection or HTTP request (success and failure) with client, service, instance, bytes, duration, result |
-| Security | audit trail (who did what), IP rules, enrollment tokens |
+| Overview | clients online, services, healthy backends, throughput; the busiest 10 services and tunnels |
+| Traffic | throughput and connections over time; the busiest 10 services and tunnels |
+| Security | charts from the audit trail: changes, sign-ins and refusals over time, who acted (people, automatic approvals, agents), what was changed, refused actions and their source addresses, agent connects/disconnects and the agents reconnecting most; the latest 10 refusals and changes; IP rules, enrollment tokens |
 | System | version, uptime, log store state, CPU/memory |
+
+Dashboard pages show charts and top-10 lists only. The full records are under
+Server GUI → **Logs**:
+
+| Page | Shows |
+|---|---|
+| Transactions | every public connection or HTTP request (success and failure) with client, service, instance, bytes, duration, result |
+| Audit log | every audited event (who, what, object, source address, result, detail) with time range, result, who and action filters, search, sorting, paging and CSV export |
 
 Where logs go: **ClickHouse** (database `dip_tunnellb`; a least-privilege
 user is created by `server/deploy/setup_logdb.sh`) or **CSV** files (one per
@@ -432,8 +559,9 @@ Prometheus: `http://127.0.0.1:7901/metrics` on the server.
 | Public port *cannot open* | Another program uses the port, or it is outside the allowed range; see the error on Public ports. |
 | 503 on an HTTP port | No healthy instance: Service health *down* at the agent, or health check failing on the server (Services → instances → last error). |
 | Browser certificate warning on HTTPS ports | Expected with the server CA; configure certificate files (§5.1). |
-| Locked out of the GUI | Wait 1 minute; on the server `tunnellb-server passwd -user admin -default` resets to `12345678` (change at next sign-in). |
-| Agent GUI password lost | `tunnellb-agent gui-password -reset` (as root/Administrator). |
+| Locked out of the GUI | Wait 1 minute, or set a new password on the server: `sudo tlb-set-gui-admin-password`. |
+| Agent GUI password lost | On the agent: `sudo tlb-set-gui-admin-password` (Windows: `tlb-set-gui-admin-password.cmd`, elevated). |
+| Agent *Waiting for approval* | Server → Requests → Agents asking to join: approve it (compare the pairing code). |
 
 ---
 

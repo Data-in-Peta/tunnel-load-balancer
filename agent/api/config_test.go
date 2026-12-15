@@ -70,3 +70,27 @@ func TestAgentName(t *testing.T) {
 		t.Fatal("multi-line name accepted")
 	}
 }
+
+// An installed agent cannot create files in its root-owned config directory
+// but owns the file itself: Save rewrites it in place.
+func TestSaveReadOnlyDir(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	dir := t.TempDir()
+	p := filepath.Join(dir, "agent.yaml")
+	c := &Config{Servers: []ServerConfig{{Name: "a", Address: "h:1"}}, StateDir: dir}
+	if err := c.Save(p); err != nil {
+		t.Fatal(err)
+	}
+	os.Chmod(dir, 0o500)
+	defer os.Chmod(dir, 0o700)
+	c.Servers = append(c.Servers, ServerConfig{Name: "b", Address: "h:2"})
+	if err := c.Save(p); err != nil {
+		t.Fatalf("save in a read-only directory: %v", err)
+	}
+	got, err := LoadConfig(p)
+	if err != nil || len(got.Servers) != 2 {
+		t.Fatalf("reload: %v %+v", err, got)
+	}
+}

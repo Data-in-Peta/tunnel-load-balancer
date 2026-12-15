@@ -17,11 +17,15 @@ public_names:
 tunnel:
   listen: ":7443"          # TLS/TCP and QUIC/UDP on the same port
   disable_quic: false
-  plain_listen: ""         # e.g. ":7444" to allow data mode "none"; empty = disabled
+  plain_listen: ":7444"    # data mode "none" (tunnel only, the agents' default); empty = disabled
   plain_advertise: ""      # host:port agents dial for plain data (default: server host + plain port)
   heartbeat: 10s
   client_cert_ttl: 720h
   stream_open_timeout: 10s
+  manual_service_tokens: false  # false = approved services get their service token at the agent automatically
+  disable_join_requests: false  # true = agents need an enrollment token; false = they may ask to join (approve under Requests)
+  join_max_pending: 1000        # join requests waiting for approval, all together
+  join_max_pending_per_ip: 200  # ... from one source address (a site's agents often share one NAT address)
 
 # Public side: every service endpoint gets its own public port (protocol +
 # port, chosen at the agent and approved in the GUI under Requests). There

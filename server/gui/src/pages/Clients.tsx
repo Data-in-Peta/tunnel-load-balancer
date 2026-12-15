@@ -41,7 +41,7 @@ export default function Clients() {
         <table>
           <thead>
             <tr>
-              <th>Client (name / ID)</th>
+              <th>Client</th>
               <th>Status</th>
               <th>Tunnel</th>
               <th>Peer</th>
@@ -56,24 +56,20 @@ export default function Clients() {
             {data?.map((c) => (
               <Fragment key={c.id}>
                 <tr className="click" onClick={() => setOpen(open === c.id ? null : c.id)}>
-                  <td>
+                  <td title={c.platform || c.os || ''}>
                     <span className="ident">
                       <span className="name">{c.name}</span>
                       <span className="id">{c.id}</span>
                     </span>
-                    <div className="help">{c.platform || c.os || '—'}</div>
                   </td>
                   <td>
                     <StatusBadge status={c.status} /> {c.draining && <Badge kind="warn">draining</Badge>}
                   </td>
                   <td>
                     {c.online ? (
-                      <>
-                        <Badge kind="good">online</Badge>{' '}
-                        <span className="help">
-                          {c.tunnel?.transport} · {c.tunnel?.data_mode}
-                        </span>
-                      </>
+                      <span title={`${c.tunnel?.transport} · ${c.tunnel?.data_mode === 'none' ? 'data encryption off (handshake post-quantum)' : 'data encrypted'}${c.tunnel?.key_exchange ? ` · handshake ${c.tunnel.key_exchange} · ${c.tunnel.cipher} · ${c.tunnel.offload}` : ''}`}>
+                        <Badge kind="good">online</Badge>
+                      </span>
                     ) : (
                       <Badge kind="neutral">offline</Badge>
                     )}
@@ -84,30 +80,20 @@ export default function Clients() {
                   <td>{c.agent_version || '—'}</td>
                   <td>{c.online ? 'now' : ago(c.last_seen)}</td>
                   <td onClick={(e) => e.stopPropagation()}>
-                    <div className="row end">
+                    <span className="row-icons">
                       {operator && c.status !== 'disabled' && (
-                        <button className="small" title="Create a one-time enrollment token for this client's agent" onClick={() => enroll(c)}>
-                          {c.status === 'pending' ? 'Enroll' : 'Re-enroll'}
-                        </button>
+                        <IconBtn icon="key" label={`${c.status === 'pending' ? 'Enroll' : 'Re-enroll'}: one-time enrollment token for ${c.name}`} onClick={() => enroll(c)} />
                       )}
                       {operator && c.status === 'active' && (
-                        <button
-                          className="small"
-                          title={
-                            c.draining
-                              ? 'Send new connections to this client again'
-                              : 'Stop sending new connections to this client (all its services); open connections finish normally. Use before maintenance.'
-                          }
+                        <IconBtn
+                          icon={c.draining ? 'play' : 'pause'}
+                          label={c.draining ? 'Undrain: send new connections to this client again' : 'Drain: no new connections to this client; open ones finish (before maintenance)'}
                           onClick={() => action(c, c.draining ? 'undrain' : 'drain')}
-                        >
-                          {c.draining ? 'Undrain' : 'Drain'}
-                        </button>
+                        />
                       )}
-                      <span className="row-icons">
-                        <IconBtn icon="view" label={open === c.id ? `Hide ${c.name} details` : `View ${c.name}`} onClick={() => setOpen(open === c.id ? null : c.id)} />
-                        {admin && <IconBtn icon="edit" label={`Edit ${c.name} policy`} onClick={() => setEditing(c)} />}
-                      </span>
-                    </div>
+                      <IconBtn icon="view" label={open === c.id ? `Hide ${c.name} details` : `View ${c.name}`} onClick={() => setOpen(open === c.id ? null : c.id)} />
+                      {admin && <IconBtn icon="edit" label={`Edit ${c.name} policy`} onClick={() => setEditing(c)} />}
+                    </span>
                   </td>
                 </tr>
                 {open === c.id && (
@@ -188,13 +174,13 @@ export default function Clients() {
         />
       )}
       {token && (
-        <Modal title={`Enrollment token for ${token.client}`} onClose={() => setToken(null)} actions={<button onClick={() => setToken(null)}>Done</button>}>
+        <Modal title={`Enrollment Token For ${token.client}`} onClose={() => setToken(null)} actions={<button onClick={() => setToken(null)}>Done</button>}>
           <p className="help">Single use, valid until {when(token.expires_at)}. It is shown only now.</p>
           <div className="token">{token.token}</div>
           <div className="row" style={{ marginTop: 8 }}>
             <Copy text={token.token} />
           </div>
-          <h3 style={{ marginTop: 16 }}>On the service host</h3>
+          <h3 style={{ marginTop: 16 }}>On The Service Host</h3>
           <div className="token">
             tunnellb-agent enroll -server {server}:{port} -token {token.token}
           </div>

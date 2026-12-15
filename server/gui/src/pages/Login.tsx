@@ -172,6 +172,10 @@ export default function Login({ onLogin }: { onLogin: (m: Me) => void }) {
   return (
     <AuthLayout>
       <form className="auth-form" onSubmit={submit} onKeyDown={keys} onKeyUp={keys} noValidate={false}>
+        <div>
+          <h1>Sign In</h1>
+          <p className="auth-sub">to the TLB Server console</p>
+        </div>
         {error && (
           <div className="auth-error" role="alert">
             {error}

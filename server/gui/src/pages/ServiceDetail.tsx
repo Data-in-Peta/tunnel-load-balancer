@@ -4,8 +4,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { ALGORITHMS, ago, bytes, del, enc, get, patch, post, put, type Client, type Grant, type Route, type Service } from '../api'
-import { endpointLink, PortState } from './Routes'
-import { Badge, Confirm, Empty, HealthBadge, Ident, Modal, PageHead, TokenDialog, copyText, useAction, useCan, usePoll, useToast } from '../components/ui'
+import { endpointHref, endpointLink, PortState } from './Routes'
+import { Badge, Confirm, Empty, HealthBadge, CopyAddr, IconBtn, Ident, Modal, PageHead, TokenDialog, copyText, useAction, useCan, usePoll, useToast } from '../components/ui'
 
 export default function ServiceDetail() {
   const { id = '' } = useParams()
@@ -59,6 +59,8 @@ export default function ServiceDetail() {
         )}
       </PageHead>
 
+      <RoutesPanel service={s} ssh={data.ssh} admin={admin} onSaved={reload} />
+
       <div className="panel">
         <h2>Instances</h2>
         <div className="table-wrap">
@@ -109,23 +111,20 @@ export default function ServiceDetail() {
 
       <div className="panel">
           <div className="between">
-            <h2>Granted clients</h2>
+            <h2>Granted Clients</h2>
             {admin && (
               <button className="small" onClick={() => setGranting(true)}>
                 Grant client
               </button>
             )}
           </div>
-          <p className="help" style={{ marginTop: 4 }}>
-            Only these clients may serve {s.name}, and each only with its own service token.
-          </p>
           <div className="table-wrap">
           <table>
             <thead>
               <tr>
                 <th>Client</th>
                 <th>Service token</th>
-                <th className="num">Weight</th>
+                <th className="num" title="0 = the weight the agent asks for (default 1)">Weight</th>
                 <th className="num">Max conns</th>
                 <th>State</th>
                 <th />
@@ -148,43 +147,33 @@ export default function ServiceDetail() {
                         <input
                           style={{ width: 70, textAlign: 'right' }}
                           type="number"
-                          min={1}
+                          min={0}
                           max={1000}
+                          title="0 = the weight the agent asks for"
                           defaultValue={g.weight}
                           onBlur={(e) => Number(e.target.value) !== g.weight && run(() => put(gp, { weight: Number(e.target.value) }), 'Weight saved', reload)}
                         />
-                      ) : (
+                      ) : g.weight ? (
                         g.weight
+                      ) : (
+                        'agent'
                       )}
                     </td>
                     <td className="num">{g.max_conns || '∞'}</td>
                     <td>{!g.enabled ? <Badge kind="neutral">disabled</Badge> : g.draining ? <Badge kind="warn">draining</Badge> : <Badge kind="good">active</Badge>}</td>
                     <td>
-                      <div className="row end">
-                        {admin && !!g.token_created_at && (
-                          <button className="small" title="Copy this client's current service token" onClick={() => copyToken(g)}>
-                            Copy token
-                          </button>
-                        )}
-                        {admin && (
-                          <button className="small" title="Create a new service token; the old one stops working" onClick={() => setRenewing(g)}>
-                            New token
-                          </button>
-                        )}
+                      <span className="row-icons">
+                        {admin && !!g.token_created_at && <IconBtn icon="copy" label="Copy this client's current service token" onClick={() => copyToken(g)} />}
+                        {admin && <IconBtn icon="key" label="New service token (the old one stops working)" onClick={() => setRenewing(g)} />}
                         {operator && (
-                          <button
-                            className="small"
-                            title={g.draining ? 'Send new connections of this service to this client again' : 'Stop sending new connections of this service to this client; open ones finish'}
-                            onClick={() => run(() => post(`${gp}/${g.draining ? 'undrain' : 'drain'}`), g.draining ? 'Undrained' : 'Draining', reload)}>
-                            {g.draining ? 'Undrain' : 'Drain'}
-                          </button>
+                          <IconBtn
+                            icon={g.draining ? 'play' : 'pause'}
+                            label={g.draining ? 'Undrain: send new connections of this service to this client again' : 'Drain: no new connections of this service to this client; open ones finish'}
+                            onClick={() => run(() => post(`${gp}/${g.draining ? 'undrain' : 'drain'}`), g.draining ? 'Undrained' : 'Draining', reload)}
+                          />
                         )}
-                        {admin && (
-                          <button className="small danger" onClick={() => run(() => del(gp), 'Grant removed', reload)}>
-                            Remove
-                          </button>
-                        )}
-                      </div>
+                        {admin && <IconBtn icon="trash" label={`Remove the grant of ${clientName(g.client_id) || g.client_id}`} onClick={() => run(() => del(gp), 'Grant removed', reload)} />}
+                      </span>
                     </td>
                   </tr>
                 )
@@ -195,7 +184,6 @@ export default function ServiceDetail() {
           {(data.grants ?? []).length === 0 && <Empty>No client is granted yet.</Empty>}
       </div>
 
-      <RoutesPanel service={s} ssh={data.ssh} admin={admin} onSaved={reload} />
 
       <div className="grid cols-2" id="settings">
         <LBPolicy s={s} onSaved={reload} readOnly={!admin} />
@@ -220,7 +208,7 @@ export default function ServiceDetail() {
       )}
       {renewing && (
         <Confirm
-          title="New token"
+          title="New Token"
           text={`Create a new service token for ${clientName(renewing.client_id) || renewing.client_id}? Its current token stops working at once, so ${s.name} stops on that client until the new one is entered at the agent.`}
           onYes={() =>
             run(
@@ -263,7 +251,7 @@ function RoutesPanel({ service, ssh, admin, onSaved }: { service: Service; ssh?:
   return (
     <div className="panel stack">
       <div className="between">
-        <h2 style={{ margin: 0 }}>Public ports</h2>
+        <h2 style={{ margin: 0 }}>Public Ports</h2>
         <Link to="/routes">Manage ports</Link>
       </div>
       <table>
@@ -273,7 +261,9 @@ function RoutesPanel({ service, ssh, admin, onSaved }: { service: Service; ssh?:
               <td className="mono">
                 <b>{r.port}</b> {r.protocol}
               </td>
-              <td className="mono small-text">{endpointLink(r, service.name).replace('USER', ssh?.user || 'USER')}</td>
+              <td>
+                <CopyAddr value={endpointLink(r, service.name).replace('USER', ssh?.user || 'USER')} href={endpointHref(r)} />
+              </td>
               <td>
                 <PortState r={r} />
               </td>
@@ -310,7 +300,7 @@ function SSHForm({ service, user, onClose, onSaved }: { service: Service; user: 
   const ok = /^[a-zA-Z0-9._-]{1,32}$/.test(u) && (pw === '' ? !!user : pw.length >= 8)
   return (
     <Modal
-      title={`SSH gateway login of ${service.name}`}
+      title={`SSH Gateway Login Of ${service.name}`}
       onClose={onClose}
       actions={
         <>
@@ -349,7 +339,7 @@ function LBPolicy({ s, onSaved, readOnly }: { s: Service; onSaved: () => void; r
   const [v, set] = useForm({ algorithm: s.algorithm, hash_key: s.hash_key, retry_budget: s.retry_budget, slow_start_s: s.slow_start_s, max_conns: s.max_conns })
   return (
     <div className="panel">
-      <h2>Load balancing</h2>
+      <h2>Load Balancing</h2>
       <fieldset disabled={readOnly} style={{ border: 0, padding: 0, margin: 0 }}>
         <div className="form">
           <label>
@@ -365,19 +355,22 @@ function LBPolicy({ s, onSaved, readOnly }: { s: Service; onSaved: () => void; r
             <input value={v.hash_key} onChange={set('hash_key')} disabled={v.algorithm !== 'consistent-hash'} />
             <span className="help">source-ip, header:Name or cookie:Name</span>
           </label>
-          <label>
+          {s.protocol === 'http' && v.algorithm === 'ip-port-modulo' && (
+            <p className="notice" style={{ gridColumn: '1 / -1', margin: 0 }}>
+              Per connection: a browser&apos;s requests all reach one instance. Round-robin spreads each request.
+            </p>
+          )}
+          <label title="Other instances tried when a stream cannot open">
             Retry budget
             <input type="number" min={0} max={10} value={v.retry_budget} onChange={set('retry_budget')} />
-            <span className="help">other instances tried when a stream cannot open</span>
           </label>
           <label>
             Slow start (s)
             <input type="number" min={0} value={v.slow_start_s} onChange={set('slow_start_s')} />
           </label>
           <label>
-            Service connection limit
-            <input type="number" min={0} value={v.max_conns} onChange={set('max_conns')} />
-            <span className="help">0 = no limit</span>
+            Connection limit
+            <input type="number" min={0} value={v.max_conns} onChange={set('max_conns')} placeholder="0 = no limit" title="0 = no limit" />
           </label>
         </div>
         {!readOnly && (
@@ -405,7 +398,7 @@ function HealthPolicy({ s, onSaved, readOnly }: { s: Service; onSaved: () => voi
   })
   return (
     <div className="panel">
-      <h2>Health check</h2>
+      <h2>Health Check</h2>
       <fieldset disabled={readOnly} style={{ border: 0, padding: 0, margin: 0 }}>
         <div className="form">
           <label>
@@ -456,11 +449,11 @@ function HealthPolicy({ s, onSaved, readOnly }: { s: Service; onSaved: () => voi
 
 function GrantForm({ clients, onClose, onSave }: { clients: Client[]; onClose: () => void; onSave: (client: string, weight: number, maxConns: number) => void }) {
   const [client, setClient] = useState(clients[0]?.id ?? '')
-  const [weight, setWeight] = useState(1)
+  const [weight, setWeight] = useState(0)
   const [maxConns, setMaxConns] = useState(0)
   return (
     <Modal
-      title="Grant a client"
+      title="Grant A Client"
       onClose={onClose}
       actions={
         <>
@@ -487,12 +480,12 @@ function GrantForm({ clients, onClose, onSave }: { clients: Client[]; onClose: (
           </label>
           <label>
             Weight
-            <input type="number" min={1} max={1000} value={weight} onChange={(e) => setWeight(Number(e.target.value))} />
+            <input type="number" min={0} max={1000} value={weight} onChange={(e) => setWeight(Number(e.target.value))} />
+            <span className="help">0 = the weight the agent asks for (default 1); 1..1000 overrides it</span>
           </label>
           <label>
             Max connections
-            <input type="number" min={0} value={maxConns} onChange={(e) => setMaxConns(Number(e.target.value))} />
-            <span className="help">0 = no limit</span>
+            <input type="number" min={0} value={maxConns} onChange={(e) => setMaxConns(Number(e.target.value))} title="0 = no limit" />
           </label>
         </div>
       )}

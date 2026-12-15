@@ -56,11 +56,11 @@ export default function Account() {
   const { me, logout } = useContext(AuthCtx)
   return (
     <div className="stack" style={{ maxWidth: 560 }}>
-      <PageHead title="My account" sub={me ? `${me.username} · ${me.role} · session until ${when(me.expires_at)}` : ''}>
+      <PageHead title="My Account" sub={me ? `${me.username} · ${me.role} · session until ${when(me.expires_at)}` : ''}>
         <button onClick={logout}>Sign out</button>
       </PageHead>
       <div className="panel stack">
-        <h2>Change password</h2>
+        <h2>Change Password</h2>
         <ChangePassword />
       </div>
     </div>

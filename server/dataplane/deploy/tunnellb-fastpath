@@ -1,0 +1,310 @@
+#!/usr/bin/python3 -I
+# Organization: Data in Peta
+# Author: Arpana Shrivastva
+"""tunnellb-fastpath - apply the fast-path settings saved in a TunnelLB GUI (root).
+
+The server and the agent run unprivileged; their GUIs save the administrator's
+choice as <data dir>/fastpath/settings.json. tunnellb-fastpath-apply.path
+starts this helper when such a file changes. It validates the newest request,
+writes /etc/tunnellb/dataplane.conf, then starts (or stops) the fast path:
+
+    enabled  -> systemctl enable + restart tunnellb-dataplane
+                (binds the NIC to DPDK, VPP takes it, its address moves to the
+                kernel tap twin tlb-pub, so SSH and the GUI stay reachable)
+    disabled -> systemctl disable --now tunnellb-dataplane
+                (the NIC goes back to its kernel driver and network manager)
+
+The outcome goes to /var/lib/tunnellb-dataplane/status.json, which both GUIs
+read. If the fast path does not come up, it is switched off again so the host
+keeps its network after a reboot.
+
+    tunnellb-fastpath apply           apply the newest saved request (path unit)
+    tunnellb-fastpath state S [MSG]   record a state (used by tunnellb-dataplane)
+"""
+import ipaddress
+import json
+import os
+import subprocess
+import sys
+import time
+
+REQUESTS = ["/var/lib/tunnellb/fastpath/settings.json",
+            "/var/lib/tunnellb-agent/fastpath/settings.json"]
+STATE_DIR = "/var/lib/tunnellb-dataplane"
+STATUS = STATE_DIR + "/status.json"
+CONF = "/etc/tunnellb/dataplane.conf"
+UNIT = "tunnellb-dataplane.service"
+DPDK_DRIVERS = {"e1000e", "e1000", "igb", "igc", "ixgbe", "ixgbevf", "i40e", "iavf", "ice",
+                "bnxt_en", "virtio-pci", "virtio_net", "vmxnet3", "ena", "gve", "qede",
+                "enic", "atlantic"}
+
+
+def log(msg):
+    print("[tunnellb-fastpath] " + msg, flush=True)
+
+
+def read_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def write_status(**kw):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    st = read_json(STATUS) or {}
+    st.update(kw)
+    st["time"] = int(time.time())
+    tmp = STATUS + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f, indent=2)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, STATUS)
+
+
+def newest_request():
+    best = None
+    for p in REQUESTS:
+        try:
+            m = os.stat(p).st_mtime
+        except OSError:
+            continue
+        if best is None or m > best[0]:
+            best = (m, p)
+    return best[1] if best else None
+
+
+def sysfs(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+USERSPACE = ("vfio-pci", "uio_pci_generic", "igb_uio")
+
+
+def bound_driver(pci):
+    return os.path.basename(os.path.realpath("/sys/bus/pci/devices/%s/driver" % pci))
+
+
+def kernel_driver(pci):
+    drv = bound_driver(pci)
+    if drv in USERSPACE and sysfs(STATE_DIR + "/pub.pci") == pci:
+        drv = sysfs(STATE_DIR + "/pub.driver") or drv
+    return drv
+
+
+def vfio_users(pci):
+    """PIDs (other than VPP of tunnellb-dataplane) holding the port's VFIO group open."""
+    try:
+        grp = os.path.basename(os.readlink("/sys/bus/pci/devices/%s/iommu_group" % pci))
+    except OSError:
+        return []
+    want = "/dev/vfio/" + grp
+    ours = systemctl("show", "-p", "MainPID", "--value", UNIT).stdout.strip()
+    users = []
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        if pid == ours:
+            continue
+        try:
+            for fd in os.listdir("/proc/%s/fd" % pid):
+                if os.readlink("/proc/%s/fd/%s" % (pid, fd)) == want:
+                    users.append(pid)
+                    break
+        except OSError:
+            continue
+    return users
+
+
+def validate(s):
+    pci = str(s.get("pci", "")).strip()
+    workers = int(s.get("workers", 0))
+    rxq = int(s.get("rx_queues", 1) or 1)
+    cpus = os.cpu_count() or 1
+    if workers < 0 or workers > max(cpus - 2, 0):
+        raise ValueError("worker threads must be 0..%d" % max(cpus - 2, 0))
+    if rxq < 1 or rxq > 64:
+        raise ValueError("RX queues must be 1..64")
+    if not s.get("enabled"):
+        return
+    if not pci or "/" in pci or not os.path.isdir("/sys/bus/pci/devices/" + pci):
+        raise ValueError("no PCI device %r on this host" % pci)
+    if not sysfs("/sys/bus/pci/devices/%s/class" % pci).startswith("0x02"):
+        raise ValueError("%s is not a network port" % pci)
+    drv = kernel_driver(pci)
+    if drv in USERSPACE:
+        # bound to vfio-pci by another tool: DPDK-ready; refuse it while
+        # another DPDK program (e.g. EasySDWAN's VPP) has it open
+        users = vfio_users(pci)
+        if users:
+            names = sorted({sysfs("/proc/%s/comm" % u) or u for u in users})
+            raise ValueError("%s is in use by another DPDK program (%s)" % (pci, ", ".join(names)))
+    elif drv not in DPDK_DRIVERS:
+        raise ValueError("DPDK has no driver for %s (%s)" % (pci, drv or "unknown"))
+    net = ipaddress.ip_interface(str(s.get("address", "")).strip())
+    if net.version != 4:
+        raise ValueError("address must be IPv4")
+    # Never take a port that carries another address (the management port,
+    # or a stale choice after the NICs or IPs were changed).
+    ifs = os.listdir("/sys/bus/pci/devices/%s/net" % pci) if os.path.isdir("/sys/bus/pci/devices/%s/net" % pci) else []
+    for ifname in ifs:
+        r = subprocess.run(["ip", "-4", "-o", "addr", "show", "dev", ifname], capture_output=True, text=True)
+        have = [ipaddress.ip_interface(w.split()[3]).ip for w in r.stdout.splitlines() if len(w.split()) > 3]
+        if have and net.ip not in have:
+            raise ValueError("%s (%s) carries %s, not %s: it looks like another port (management?); choose the port that has %s"
+                             % (pci, ifname, ", ".join(map(str, have)), net.ip, net.ip))
+    gw = str(s.get("gateway", "")).strip()
+    if gw:
+        g = ipaddress.ip_address(gw)
+        if g.version != 4 or g not in net.network or g == net.ip:
+            raise ValueError("gateway %s is not a host in %s" % (gw, net.network))
+
+
+# Crypto devices DPDK drives (crypto_qat, crypto_ccp): QAT virtual functions
+# and the AMD CCP v5 generations. QAT physical functions are not given to
+# DPDK: their kernel driver creates the VFs (sriov_numvfs).
+CRYPTO_IDS = {
+    "8086:0443", "8086:37c9", "8086:19e3", "8086:18ef", "8086:18a1",
+    "8086:4941", "8086:4943", "8086:4945", "8086:4947",
+    "1022:1456", "1022:1468",
+}
+
+
+def crypto_devices():
+    out = []
+    root = "/sys/bus/pci/devices"
+    for pci in sorted(os.listdir(root)) if os.path.isdir(root) else []:
+        ven = sysfs("%s/%s/vendor" % (root, pci)).replace("0x", "")
+        dev = sysfs("%s/%s/device" % (root, pci)).replace("0x", "")
+        if "%s:%s" % (ven, dev) in CRYPTO_IDS:
+            out.append(pci)
+    return out
+
+
+def crypto_mode(s):
+    m = str(s.get("crypto_offload") or "auto")
+    if m not in ("auto", "qat", "cpu", "software"):
+        raise ValueError("crypto offload must be auto, qat, cpu or software")
+    return m
+
+
+def write_conf(s):
+    pci = s.get("pci", "") if s.get("enabled") or s.get("pci") else ""
+    lines = [
+        "# /etc/tunnellb/dataplane.conf - written by tunnellb-fastpath from the GUI",
+        "# (Settings > Fast path, saved by %s). Change it in the GUI, not here."
+        % (s.get("saved_by") or "?"),
+        "FASTPATH_ENABLED=%s" % ("yes" if s.get("enabled") else "no"),
+        'PUB_PCI="%s"' % pci,
+        'PUB_NAME="pub0"',
+        'PUB_HOST_IF="tlb-pub"',
+        'PUB_ADDR="%s"' % str(s.get("address", "")).strip(),
+        'PUB_GW="%s"' % str(s.get("gateway", "")).strip(),
+        "PUB_METRIC=100",
+        "PUB_MTU=1500",
+        'DATA_PCI=""',
+        'CRYPTO_OFFLOAD="%s"' % crypto_mode(s),
+        'CRYPTO_PCI="%s"' % (" ".join(crypto_devices()) if crypto_mode(s) in ("auto", "qat") else ""),
+        "HUGEPAGES_2M=512",
+        "VPP_MAIN_CORE=1",
+        "VPP_WORKERS=%d" % int(s.get("workers", 0)),
+        "PUB_RX_QUEUES=%d" % int(s.get("rx_queues", 1) or 1),
+        "CPU_MODE=%s" % ("performance" if s.get("cpu_mode") == "performance" else "balanced"),
+        "VPP_BUFFERS=32768",
+        "TLB_ENABLE_ON_PUB=yes",
+        "",
+    ]
+    for ln in lines[2:]:
+        if any(c in ln for c in "`$\\;&|") :
+            raise ValueError("unsafe value in settings")
+    os.makedirs(os.path.dirname(CONF), exist_ok=True)
+    tmp = CONF + ".tmp"
+    with open(tmp, "w") as f:
+        f.write("\n".join(lines))
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, CONF)
+
+
+def systemctl(*args):
+    return subprocess.run(["systemctl", *args], capture_output=True, text=True)
+
+
+def journal_tail():
+    r = subprocess.run(["journalctl", "-u", UNIT, "-n", "8", "--no-pager", "-o", "cat"],
+                       capture_output=True, text=True)
+    lines = [l for l in r.stdout.splitlines() if "ERROR" in l or "error" in l]
+    return (lines or r.stdout.splitlines() or [""])[-1][:400]
+
+
+def apply():
+    path = newest_request()
+    if not path:
+        log("no saved request")
+        return 0
+    s = read_json(path)
+    if not isinstance(s, dict):
+        write_status(state="failed", message="cannot read " + path, source=path)
+        return 1
+    rid = s.get("request_id", "")
+    st = read_json(STATUS) or {}
+    if rid and st.get("request_id") == rid and st.get("state") != "applying":
+        log("request %s already applied" % rid)
+        return 0
+    src = "agent" if "tunnellb-agent" in path else "server"
+    write_status(state="applying", message="applying settings from the %s GUI" % src,
+                 request_id=rid, source=path)
+    try:
+        validate(s)
+        write_conf(s)
+    except (ValueError, TypeError) as e:
+        write_status(state="failed", message=str(e), request_id=rid, source=path)
+        log("rejected: %s" % e)
+        return 1
+
+    if not s.get("enabled"):
+        systemctl("disable", "--now", UNIT)
+        write_status(state="stopped", message="fast path off; the port is back with the kernel",
+                     request_id=rid, source=path, applied=s)
+        log("fast path off")
+        return 0
+
+    systemctl("enable", UNIT)
+    r = systemctl("restart", UNIT)
+    time.sleep(2)
+    active = systemctl("is-active", UNIT).stdout.strip() == "active"
+    if r.returncode == 0 and active:
+        crypto = sysfs("/var/lib/tunnellb-dataplane/crypto")
+        write_status(state="running", message="VPP owns %s; host services via tap tlb-pub%s"
+                     % (s.get("pci"), "; ESP crypto: " + crypto if crypto else ""),
+                     request_id=rid, source=path, applied=s)
+        log("fast path running on %s" % s.get("pci"))
+        return 0
+    msg = journal_tail() or r.stderr.strip()
+    # Keep the host reachable: switch the fast path off again.
+    systemctl("disable", "--now", UNIT)
+    s_off = dict(s, enabled=False)
+    write_conf(s_off)
+    write_status(state="failed", message="did not start, switched off again: " + msg,
+                 request_id=rid, source=path, applied=s_off)
+    log("failed: %s" % msg)
+    return 1
+
+
+def main():
+    if os.geteuid() != 0:
+        print("run as root", file=sys.stderr)
+        return 1
+    if len(sys.argv) >= 2 and sys.argv[1] == "apply":
+        return apply()
+    if len(sys.argv) >= 3 and sys.argv[1] == "state":
+        write_status(state=sys.argv[2], message=" ".join(sys.argv[3:]))
+        return 0
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

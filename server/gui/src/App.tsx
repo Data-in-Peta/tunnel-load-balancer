@@ -1,10 +1,13 @@
 // Organization: Data in Peta
 // Author: Arpana Shrivastva
 
-import { useCallback, useEffect, useState, type ReactNode } from 'react'
+import { useCallback, useContext, useEffect, useState, type ReactNode } from 'react'
 import { NavLink, Navigate, Route, Routes, useLocation } from 'react-router-dom'
 import { get, post, setCSRF, setUnauthorizedHandler, type Me } from './api'
 import { AuthCtx, Icon, ToastProvider, useCan, usePoll } from './components/ui'
+import { infoDialog } from './components/Dialog'
+import { IDLE_MINUTES, useIdleSignOut } from './idle'
+import { setPublicHost } from './pages/Routes'
 import Login, { AuthLayout } from './pages/Login'
 import Overview from './pages/Overview'
 import Clients from './pages/Clients'
@@ -14,6 +17,7 @@ import RoutesPage from './pages/Routes'
 import Traffic from './pages/Traffic'
 import Transactions from './pages/Transactions'
 import Security from './pages/Security'
+import AuditLog from './pages/AuditLog'
 import System from './pages/System'
 import Users from './pages/Users'
 import Account, { ChangePassword } from './pages/Account'
@@ -54,7 +58,7 @@ export default function App() {
           <AuthLayout>
             <div className="auth-form">
               <div>
-                <h1>Set your password</h1>
+                <h1>Set Your Password</h1>
                 <p className="auth-sub">One more step before the console opens</p>
               </div>
               <p className="notice">
@@ -76,13 +80,29 @@ export default function App() {
 
 function Shell() {
   const admin = useCan('admin')
-  const waiting = usePoll<unknown[]>('/tlb_api/v1/requests?status=pending', 10000).data?.length ?? 0
+  const { logout } = useContext(AuthCtx)
+  useEffect(() => {
+    get<{ public_host?: string }>('/tlb_api/v1/status')
+      .then((st) => st.public_host && setPublicHost(st.public_host))
+      .catch(() => {})
+  }, [])
+  useIdleSignOut(() => {
+    logout()
+    infoDialog(`You were signed out after ${IDLE_MINUTES} minutes without activity.`, 'Signed Out')
+  })
+  const waiting =
+    (usePoll<unknown[]>('/tlb_api/v1/requests?status=pending', 10000).data?.length ?? 0) +
+    (usePoll<unknown[]>('/tlb_api/v1/join-requests?status=pending', 10000).data?.length ?? 0)
   const dashboard = [
     ['/', 'Overview', 'overview'],
     ['/traffic', 'Traffic', 'traffic'],
-    ['/transactions', 'Transactions', 'transactions'],
     ['/security', 'Security', 'security'],
     ['/system', 'System', 'system']
+  ]
+  // Full data grids live under Logs; the dashboard pages show charts and top-N lists.
+  const logs = [
+    ['/transactions', 'Transactions', 'transactions'],
+    ['/audit', 'Audit log', 'audit']
   ]
   const nav = [
     ['/clients', 'Clients', 'clients'],
@@ -112,6 +132,9 @@ function Shell() {
           <NavGroup label="Dashboard" icon="dashboard" paths={dashboard.map((d) => d[0])}>
             {dashboard.map(link)}
           </NavGroup>
+          <NavGroup label="Logs" icon="logs" paths={logs.map((d) => d[0])}>
+            {logs.map(link)}
+          </NavGroup>
           {nav.map(link)}
         </nav>
       </aside>
@@ -126,6 +149,7 @@ function Shell() {
           <Route path="/traffic" element={<Traffic />} />
           <Route path="/transactions" element={<Transactions />} />
           <Route path="/security" element={<Security />} />
+          <Route path="/audit" element={<AuditLog />} />
           <Route path="/system" element={<System />} />
           <Route path="/users" element={<Users />} />
           <Route path="/settings" element={<Settings />} />

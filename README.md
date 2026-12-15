@@ -43,6 +43,27 @@ make cross     # agent + CLI for linux/arm64 and windows/amd64/arm64
 
 Requires Go 1.27 or later. The binaries are static (`CGO_ENABLED=0`).
 
+### Offline build and offline install bundles
+
+`build/offline_build.sh` builds without internet access and produces bundles
+that install without internet:
+
+```sh
+build/offline_build.sh fetch    # online, once: Go toolchain, Go modules, npm packages -> build/offline-cache/
+build/offline_build.sh          # offline: GUIs, all binaries, bundles in dist/
+build/offline_build.sh check    # the same inside a network namespace with no network (proves nothing is downloaded)
+build/offline_build.sh source   # one tarball with sources + cache for an air-gapped build host
+```
+
+The build host needs Node.js 20+ but no Go (the toolchain pinned in `go.mod`
+comes from the cache). Output in `dist/` with `SHA256SUMS`:
+
+| Bundle | Contents | Install |
+|---|---|---|
+| `tlb-server-<v>-linux-{amd64,arm64}.tar.gz` | server, CLI, agent, systemd unit, log-store scripts, docs | `tar xzf …; sudo ./install.sh` |
+| `tlb-agent-<v>-linux-{amd64,arm64}.tar.gz` | agent, CLI, systemd unit, sample config, docs | `tar xzf …; sudo ./install.sh` |
+| `tlb-agent-<v>-windows-{amd64,arm64}.zip` | agent, CLI, sample config, `INSTALL.txt`, docs | see `INSTALL.txt` |
+
 ## Install the server
 
 ```sh
@@ -301,4 +322,6 @@ Copyright 2026 Data in Peta. Author: Arpana Shrivastva.
 Licensed under the [Apache License, Version 2.0](LICENSE): you may download,
 use, change and share the source code and the programs. Anyone who shares
 this software or work built from it, as source or as programs, must keep the
-[NOTICE](NOTICE) file and give credit to **Data in Peta**.
+[NOTICE](NOTICE) file and give credit to **Data in Peta**. The DPDK and VPP
+source archives and the QAT firmware in `server/dataplane/libs` keep their
+own licenses.

@@ -22,6 +22,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Data-in-Peta/tunnel-load-balancer/common/cryptoinfo"
+	"github.com/Data-in-Peta/tunnel-load-balancer/common/pki"
 	"github.com/Data-in-Peta/tunnel-load-balancer/common/proto"
 )
 
@@ -30,19 +32,23 @@ var Version = "dev"
 
 // ServerStatus is the state of the tunnel to one server.
 type ServerStatus struct {
-	Name          string            `json:"name"`
-	Server        string            `json:"server"` // host:port
-	State         string            `json:"state"`  // starting | connecting | connected | backoff | paused | stopped
-	Enrolled      bool              `json:"enrolled"`
-	Paused        bool              `json:"paused"`
-	Transport     string            `json:"transport,omitempty"`
-	DataMode      string            `json:"data_mode,omitempty"`
-	SessionID     string            `json:"session_id,omitempty"`
-	ClientName    string            `json:"client_name,omitempty"`
-	ClientID      string            `json:"client_id,omitempty"`
+	Name        string `json:"name"`
+	Server      string `json:"server"` // host:port
+	State       string `json:"state"`  // starting | connecting | connected | backoff | paused | stopped
+	Enrolled    bool   `json:"enrolled"`
+	Paused      bool   `json:"paused"`
+	Transport   string `json:"transport,omitempty"`
+	Cipher      string `json:"cipher,omitempty"`       // negotiated TLS cipher of the tunnel
+	Offload     string `json:"offload,omitempty"`      // how this host accelerates it (CPU AES instructions / software)
+	KeyExchange string `json:"key_exchange,omitempty"` // negotiated TLS key-exchange group (e.g. X25519MLKEM768)
+	Security    string `json:"security,omitempty"`     // chosen profile (fast / pq1024)
+	DataMode    string `json:"data_mode,omitempty"`
+	SessionID   string `json:"session_id,omitempty"`
+	ClientName  string `json:"client_name,omitempty"`
+	ClientID    string `json:"client_id,omitempty"`
 	// TokenStates: per service, the service-token check with this server:
 	// verified | missing | mismatch | server_unproven | pending | n/a
-	TokenStates map[string]string `json:"token_states,omitempty"`
+	TokenStates   map[string]string `json:"token_states,omitempty"`
 	ConnectedAt   int64             `json:"connected_at,omitempty"`
 	RTTMS         float64           `json:"rtt_ms,omitempty"`
 	LastError     string            `json:"last_error,omitempty"`
@@ -51,6 +57,10 @@ type ServerStatus struct {
 	Services      map[string]string `json:"services,omitempty"` // name -> accepted (...) | rejected: ...
 	ActiveStreams int64             `json:"active_streams"`
 	CertNotAfter  int64             `json:"cert_not_after,omitempty"`
+	// Join: "waiting" for the administrator to approve this agent's join
+	// request, or "rejected"; PairCode is the code the server shows too.
+	Join     string `json:"join,omitempty"`
+	PairCode string `json:"pair_code,omitempty"`
 }
 
 // Status is the whole agent. The ServerStatus fields at the top level are
@@ -256,7 +266,7 @@ func (a *Agent) Snapshot() Status {
 	if st.Servers == nil {
 		st.Servers = []ServerStatus{}
 	}
-	up, paused, connecting := 0, 0, 0
+	up, paused, connecting, waiting := 0, 0, 0, 0
 	for _, s := range st.Servers {
 		st.ActiveStreams += s.ActiveStreams
 		switch {
@@ -266,6 +276,8 @@ func (a *Agent) Snapshot() Status {
 			paused++
 		case s.State == "connecting" || s.State == "starting":
 			connecting++
+		case s.State == "awaiting_approval":
+			waiting++
 		}
 	}
 	n := len(st.Servers)
@@ -280,6 +292,8 @@ func (a *Agent) Snapshot() Status {
 		st.State = "paused"
 	case connecting > 0:
 		st.State = "connecting"
+	case waiting > 0:
+		st.State = "awaiting_approval"
 	default:
 		st.State = "backoff"
 	}
@@ -364,20 +378,6 @@ func (a *Agent) updateConfig(f func(c *Config)) error {
 	}
 	*a.cfg = next
 	return nil
-}
-
-// effMode is a service's data mode (integrity is carried like encrypt).
-func (a *Agent) effMode(s *ServiceConfig) string {
-	m := s.DataMode
-	if m == "" {
-		a.cfgMu.RLock()
-		m = a.cfg.DataMode
-		a.cfgMu.RUnlock()
-	}
-	if m == proto.ModeNone {
-		return proto.ModeNone
-	}
-	return proto.ModeEncrypt
 }
 
 // ---- settings ------------------------------------------------------------------------
@@ -517,26 +517,53 @@ func (a *Agent) AddServer(ctx context.Context, sv ServerConfig, token string) (*
 	if err := tmp.Validate(); err != nil {
 		return nil, err
 	}
-	resp, err := EnrollServer(ctx, &tmp, sv.Name, token)
+	var resp *proto.EnrollResponse
+	var err error
+	if token == "" {
+		resp, err = RequestJoin(ctx, &tmp, sv.Name)
+		if err != nil && strings.Contains(err.Error(), proto.JoinBusy) {
+			// The server's approval queue is full: keep the server; its
+			// link asks again with backoff until the request is taken.
+			a.log.Warn("join queue of the server is full; will ask again", "server_name", sv.Name, "err", err)
+			resp, err = &proto.EnrollResponse{Pending: true, Error: err.Error()}, nil
+		}
+	} else {
+		resp, err = EnrollServer(ctx, &tmp, sv.Name, token)
+	}
 	if err != nil {
 		return nil, err
 	}
 	if err := a.updateConfig(func(c *Config) { c.Servers = append(c.Servers, sv) }); err != nil {
 		return resp, err
 	}
-	a.log.Info("server added", "server_name", sv.Name, "server", sv.Address, "client", resp.ClientName)
+	if resp.Pending {
+		a.log.Info("server added; join request waiting for approval", "server_name", sv.Name, "server", sv.Address, "code", resp.Code)
+	} else {
+		a.log.Info("server added", "server_name", sv.Name, "server", sv.Address, "client", resp.ClientName)
+	}
 	a.ensureLink(sv.Name)
 	return resp, nil
 }
 
 // UpdateServer changes a server's address or transport and reconnects it.
-func (a *Agent) UpdateServer(name string, address, transport string) error {
+func (a *Agent) UpdateServer(name string, address, transport, security string) error {
+	if _, err := cryptoinfo.NormProfile(security); err != nil {
+		return err
+	}
+	a.cfgMu.RLock()
+	old, _ := a.cfg.ServerByName(name)
+	tmp := *a.cfg
+	a.cfgMu.RUnlock()
+	if address != "" && !strings.EqualFold(address, old.Address) {
+		a.forgetIfOtherServer(&tmp, name, address)
+	}
 	err := a.updateConfig(func(c *Config) {
 		if i := c.serverIndex(name); i >= 0 {
 			if address != "" {
 				c.Servers[i].Address = address
 			}
 			c.Servers[i].Transport = transport
+			c.Servers[i].Security = security
 		}
 	})
 	if err != nil {
@@ -549,6 +576,39 @@ func (a *Agent) UpdateServer(name string, address, transport string) error {
 	a.ensureLink(name)
 	l.reconnect()
 	return nil
+}
+
+// forgetIfOtherServer: the server's new address answers with another CA,
+// so it is another TunnelLB server. The identity (and any open join request)
+// belonged to the old one; drop them so the link asks the new one to join.
+func (a *Agent) forgetIfOtherServer(c *Config, name, address string) {
+	pin := ""
+	if b, err := os.ReadFile(c.caPath(name)); err == nil {
+		if ca, err := pki.ParseCertPEM(b); err == nil {
+			pin = pki.SPKIPin(ca)
+		}
+	}
+	if j, err := c.readJoin(name); err == nil && pin == "" {
+		pin = j.CAPin
+	}
+	if pin == "" {
+		return // nothing to keep or drop
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, newPin, err := enrollDial(ctx, address, "")
+	if err != nil {
+		a.log.Warn("new server address not reachable; keeping the identity", "server_name", name, "address", address, "err", err)
+		return
+	}
+	conn.Close()
+	if strings.EqualFold(newPin, pin) {
+		return // same server, new address
+	}
+	for _, p := range []string{c.certPath(name), c.caPath(name), c.joinPath(name)} {
+		os.Remove(p)
+	}
+	a.log.Info("new address is another server: identity dropped, asking it to join", "server_name", name, "address", address)
 }
 
 // RenameServer gives a server a new local name: its identity files move to
@@ -675,11 +735,21 @@ func (a *Agent) EnrollExisting(ctx context.Context, name, token string) (*proto.
 	a.cfgMu.RLock()
 	tmp := *a.cfg
 	a.cfgMu.RUnlock()
-	resp, err := EnrollServer(ctx, &tmp, name, token)
+	var resp *proto.EnrollResponse
+	var err error
+	if token == "" {
+		// Ask to join again: a new key; this server is unusable until approved.
+		resp, err = RequestJoin(ctx, &tmp, name)
+	} else {
+		resp, err = EnrollServer(ctx, &tmp, name, token)
+		if err == nil {
+			os.Remove(tmp.joinPath(name))
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
-	a.log.Info("server re-enrolled", "server_name", name, "client", resp.ClientName)
+	a.log.Info("server re-enrolled", "server_name", name, "client", resp.ClientName, "pending", resp.Pending)
 	if l, err := a.link(name); err == nil {
 		l.reconnect()
 	}
@@ -688,18 +758,29 @@ func (a *Agent) EnrollExisting(ctx context.Context, name, token string) (*proto.
 
 // RemoveServer disconnects and forgets a server and deletes its identity.
 // A service published only through it must be moved or removed first.
-func (a *Agent) RemoveServer(name string) error {
+//
+// A service published only through that server would be published through
+// every server once its list is empty, so it is refused unless
+// disableOrphans: then such services are kept but disabled.
+func (a *Agent) RemoveServer(name string, disableOrphans bool) error {
+	var orphans []string
 	for _, s := range a.Services() {
 		if len(s.Servers) == 1 && s.Servers[0] == name {
-			return fmt.Errorf("service %s is published only through %s; publish it elsewhere or remove it first", s.Name, name)
+			orphans = append(orphans, s.Name)
 		}
+	}
+	if len(orphans) > 0 && !disableOrphans {
+		return &OrphanError{Server: name, Services: orphans}
 	}
 	err := a.updateConfig(func(c *Config) {
 		if i := c.serverIndex(name); i >= 0 {
 			c.Servers = slices.Delete(c.Servers, i, i+1)
 		}
 		for i := range c.Services {
-			c.Services[i].Servers = slices.DeleteFunc(c.Services[i].Servers, func(n string) bool { return n == name })
+			if slices.Contains(orphans, c.Services[i].Name) {
+				c.Services[i].Disabled = true
+			}
+			c.Services[i].Servers = slices.DeleteFunc(slices.Clone(c.Services[i].Servers), func(n string) bool { return n == name })
 		}
 	})
 	if err != nil {
@@ -714,7 +795,7 @@ func (a *Agent) RemoveServer(name string) error {
 		l.stop()
 		<-l.done
 	}
-	for _, p := range []string{a.cfg.keyPath(name), a.cfg.certPath(name), a.cfg.caPath(name)} {
+	for _, p := range []string{a.cfg.keyPath(name), a.cfg.certPath(name), a.cfg.caPath(name), a.cfg.joinPath(name)} {
 		os.Remove(p)
 	}
 	if name != DefaultServer {
@@ -723,6 +804,17 @@ func (a *Agent) RemoveServer(name string) error {
 	a.log.Info("server removed", "server_name", name)
 	a.publish()
 	return nil
+}
+
+// OrphanError: removing the server would leave these services without one.
+type OrphanError struct {
+	Server   string
+	Services []string
+}
+
+func (e *OrphanError) Error() string {
+	return fmt.Sprintf("service %s is published only through %s; publish it elsewhere, remove it, or remove the server and disable it",
+		strings.Join(e.Services, ", "), e.Server)
 }
 
 var nameClean = regexp.MustCompile(`[^a-z0-9-]+`)

@@ -141,7 +141,7 @@ input[type='radio'] { width: 16px; height: 16px; accent-color: var(--accent); ma
   .stat .value { font-size: 24px; }
   .hero { padding: 20px; }
 }
-.ep-row { display: grid; grid-template-columns: minmax(0, 1fr) 110px auto; gap: 8px; align-items: center; }
+.ep-row { display: grid; grid-template-columns: minmax(0, 1fr) 120px 34px; gap: 8px; align-items: center; }
 .ep-row .ep-note { grid-column: 1 / -1; margin-top: -4px; }
 .warn-text { color: var(--bad); }
 @media (max-width: 520px) { .ep-row { grid-template-columns: minmax(0, 1fr) 90px; } .ep-row button { grid-column: 1 / -1; justify-self: start; } }
@@ -155,3 +155,16 @@ input[type='radio'] { width: 16px; height: 16px; accent-color: var(--accent); ma
 td .chip.mono { white-space: nowrap; }
 .icon-btn.danger { color: var(--bad); }
 .icon-btn.danger:hover { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 45%, var(--border-strong)); background: var(--bad-bg); }
+
+/* public address chips with copy button (Services) */
+.pub-addrs { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+.pub-addr { display: inline-flex; align-items: center; gap: 6px; padding: 2px 2px 2px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel-2); white-space: nowrap; }
+.pub-addr.off { opacity: .55; }
+.pub-addr code { font-size: 12px; color: var(--text); background: none; padding: 0; }
+.pub-addr .pa-proto { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .03em; }
+.pub-addr .pa-srv { font-size: 11px; color: var(--muted); padding-right: 6px; }
+.pa-copy { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; padding: 0; border: 0; background: none; color: var(--muted); cursor: pointer; border-radius: 4px; }
+.pa-copy:hover { color: var(--accent); background: var(--panel); }
+.pa-copy svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.form.cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+@media (max-width: 900px) { .form.cols-3 { grid-template-columns: 1fr; } }

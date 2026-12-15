@@ -1,0 +1,53 @@
+/*
+ * Organization: Data in Peta
+ * Author: Arpana Shrivastva
+ */
+/*
+ * TLB fast path binary API, used by tunnellb-server (GoVPP).
+ */
+option version = "0.1.0";
+import "vnet/interface_types.api";
+import "vnet/ip/ip_types.api";
+
+/** \\brief Turn the VIP node on or off for a public interface */
+autoreply define tunnellb_enable_disable
+{
+  u32 client_index;
+  u32 context;
+  bool enable;
+  vl_api_interface_index_t sw_if_index;
+};
+
+/** \\brief Add or delete a fast-path service (VIP, port, protocol 6/17) */
+autoreply define tunnellb_service_add_del
+{
+  u32 client_index;
+  u32 context;
+  bool is_add;
+  u32 service_id;
+  vl_api_ip4_address_t vip;
+  u16 port;
+  u8 protocol;
+};
+
+/** \\brief Add or delete a backend: one client lane (tunnel interface) */
+autoreply define tunnellb_backend_add_del
+{
+  u32 client_index;
+  u32 context;
+  bool is_add;
+  u32 service_id;
+  u32 backend_id;
+  vl_api_interface_index_t lane_sw_if_index;
+  u32 weight;
+};
+
+/** \\brief Backend state: 0 down, 1 up, 2 draining (no new flows) */
+autoreply define tunnellb_backend_set_state
+{
+  u32 client_index;
+  u32 context;
+  u32 service_id;
+  u32 backend_id;
+  u8 state;
+};

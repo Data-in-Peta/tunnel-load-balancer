@@ -3,10 +3,10 @@
 
 import { useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { ago, bytes, dur, rate, type Client, type Point, type Service, type ServiceRequest, type Status, type Tunnel } from '../api'
+import { ago, bytes, dur, maxOf, rate, type Client, type Point, type Service, type ServiceRequest, type Status, type Tunnel } from '../api'
 import { colorFor, Donut, HBars, Heatmap, Kpi, OTHER, SERIES, Widget } from '../components/Charts'
 import { LineChart } from '../components/LineChart'
-import { Badge, Empty, HealthBadge, Ident, PageHead, RangeSelect, usePoll } from '../components/ui'
+import { Badge, CopyAddr, Empty, HealthBadge, Ident, PageHead, RangeSelect, TopOf, tunnelAddrs, usePoll } from '../components/ui'
 import { ResultBadge } from './Transactions'
 import { rates } from './rates'
 
@@ -57,6 +57,8 @@ interface Dash {
 const RESULT_ORDER = ['ok', 'http_error', 'no_backend', 'open_failed', 'rejected', 'no_route', 'error', 'redirect']
 const KIND_ORDER = ['https', 'http', 'tcp', 'ssh', 'passthrough']
 const RANGE_KEY = 'tlb.overview.range'
+const TOP = 10 // rows in dashboard lists; the full lists are on their own pages
+const TOP_SERIES = 8 // services drawn in the stacked chart and the heatmap
 
 const num = (v: number) => Math.round(v).toLocaleString()
 const ms = (v: number) => (v >= 1000 ? `${(v / 1000).toFixed(2)} s` : `${v.toFixed(v < 10 ? 1 : 0)} ms`)
@@ -127,7 +129,10 @@ export default function Overview() {
   const svcKeys = useMemo(() => {
     const tot = new Map<string, number>()
     for (const c of dash?.by_service_time ?? []) tot.set(c.key, (tot.get(c.key) ?? 0) + c.count)
-    return [...tot.entries()].sort((a, b) => (a[0] === 'Other' ? 1 : b[0] === 'Other' ? -1 : b[1] - a[1])).map(([k]) => k)
+    return [...tot.entries()]
+      .sort((a, b) => (a[0] === 'Other' ? 1 : b[0] === 'Other' ? -1 : b[1] - a[1]))
+      .map(([k]) => k)
+      .slice(0, TOP_SERIES)
   }, [dash])
   const cell = useMemo(() => {
     const m = new Map<string, KeyBucket>()
@@ -156,6 +161,9 @@ export default function Overview() {
   const rtts = (tunnels ?? []).map((x) => x.rtt_ms)
   const pendingClients = (clients ?? []).filter((c) => c.status === 'pending').length
   const pending = (requests ?? []).length
+  const topServices = [...(services ?? [])].sort((a, b) => b.total_connections - a.total_connections || a.name.localeCompare(b.name)).slice(0, TOP)
+  const topTunnels = [...(tunnels ?? [])].sort((a, b) => b.bytes_in + b.bytes_out - (a.bytes_in + a.bytes_out) || b.streams - a.streams).slice(0, TOP)
+  const unhealthy = (services ?? []).flatMap((s) => s.instances.filter((i) => !i.healthy).map((i) => ({ s, i })))
 
   const result = (k: string) => (RESULT_ORDER.indexOf(k) >= 0 ? SERIES[RESULT_ORDER.indexOf(k)] : OTHER)
   const kind = (k: string) => (KIND_ORDER.indexOf(k) >= 0 ? SERIES[KIND_ORDER.indexOf(k)] : OTHER)
@@ -163,18 +171,36 @@ export default function Overview() {
 
   return (
     <div className="stack">
-      <PageHead title="Overview" sub={status ? `TLB ${status.version} · up ${dur(status.uptime_s)} · ${status.public_names?.join(', ') || 'no public name'}` : ''} />
-
-      <div className="dash-toolbar">
+      <PageHead
+        title="Overview"
+        sub={
+          status ? (
+            <span className="head-sub">
+              TLB {status.version} · up {dur(status.uptime_s)} ·{' '}
+              {tunnelAddrs(status.public_names, status.tunnel_listen).length ? (
+                <>
+                  agents:{' '}
+                  {tunnelAddrs(status.public_names, status.tunnel_listen).map((a) => (
+                    <CopyAddr key={a} value={a} title={`Tunnel listener (${status.quic ? 'TLS/TCP and QUIC/UDP' : 'TLS/TCP'}): enter this as the server address at the agent`} />
+                  ))}
+                </>
+              ) : (
+                'no public name'
+              )}
+            </span>
+          ) : (
+            ''
+          )
+        }
+      >
         <RangeSelect value={range} onChange={setRange} />
-        <span className="src" title="Totals and breakdowns come from the transaction log; throughput from the server counters">
+        <span className="dash-src" title="Totals and breakdowns come from the transaction log; throughput from the server counters">
           Transaction log · last {range}
         </span>
-        <span className="grow" />
-        <button className="small" onClick={() => setNonce((n) => n + 1)}>
+        <button className="small" title={`Totals and breakdowns from the transaction log, last ${range}`} onClick={() => setNonce((n) => n + 1)}>
           Refresh
         </button>
-      </div>
+      </PageHead>
 
       {noLog && (
         <div className="panel mini-note">
@@ -185,7 +211,7 @@ export default function Overview() {
       <div className="board">
         {/* Row 1: the selected time range */}
         <Kpi
-          label="Total traffic"
+          label="Total Traffic"
           value={t ? bytes(traffic) : '—'}
           hint={t ? `↓ ${bytes(t.bytes_in)} in · ↑ ${bytes(t.bytes_out)} out` : 'no log store'}
           spark={axis.map((ts) => (byTs.get(ts)?.bytes_in ?? 0) + (byTs.get(ts)?.bytes_out ?? 0))}
@@ -197,7 +223,7 @@ export default function Overview() {
           tone={t && t.failed ? 'warn' : undefined}
           spark={axis.map((ts) => step1(byTs.get(ts)))}
         />
-        <Kpi label="Peak throughput" value={rate(peak)} hint={`now ${rate(lastIn + lastOut)}`} spark={r.inB.map((v, i) => v + (r.outB[i] ?? 0))} />
+        <Kpi label="Peak Throughput" value={rate(peak)} hint={`now ${rate(lastIn + lastOut)}`} spark={r.inB.map((v, i) => v + (r.outB[i] ?? 0))} />
         <Kpi
           label="% Failed"
           value={t ? pctText(failPct) : '—'}
@@ -217,25 +243,25 @@ export default function Overview() {
 
         {/* Row 2: live state */}
         <Kpi
-          label="Online clients"
+          label="Online Clients"
           value={status ? `${status.tunnels} / ${status.clients_total}` : '—'}
           hint={pendingClients ? `${pendingClients} waiting for enrollment` : 'tunnels / enrolled'}
           tone={status && status.clients_total > status.tunnels ? 'warn' : undefined}
         />
         <Kpi
-          label="Published services"
+          label="Published Services"
           value={status?.services ?? '—'}
           hint={`${ports.length} public ports · ${listening} listening`}
           tone={ports.length > listening ? 'warn' : undefined}
         />
         <Kpi
-          label="Backend availability"
+          label="Backend Availability"
           value={insts.length ? pctText(pct(healthy, insts.length)) : '—'}
           hint={`${healthy} of ${insts.length} instances healthy`}
           tone={!insts.length ? undefined : healthy === insts.length ? 'good' : healthy ? 'warn' : 'bad'}
         />
         <Kpi
-          label="Encrypted tunnels"
+          label="Encrypted Tunnels"
           value={tunnels?.length ? pctText(pct(encrypted, tunnels.length)) : '—'}
           hint={tunnels ? `${encrypted} of ${tunnels.length} · ${tunnels.reduce((n, x) => n + x.streams, 0)} streams` : ''}
           tone={tunnels && tunnels.length > encrypted ? 'warn' : undefined}
@@ -244,10 +270,10 @@ export default function Overview() {
           label="Tunnel RTT"
           value={rtts.length ? ms(rtts.reduce((a, b) => a + b, 0) / rtts.length) : '—'}
           unit={rtts.length ? 'avg' : undefined}
-          hint={rtts.length ? `max ${ms(Math.max(...rtts))}` : 'no tunnel'}
+          hint={rtts.length ? `max ${ms(maxOf(rtts))}` : 'no tunnel'}
         />
         <Kpi
-          label="Pending requests"
+          label="Pending Requests"
           value={requests ? pending : '—'}
           hint={status ? `${num(status.auth_failures)} auth failures since start` : ''}
           tone={pending ? 'warn' : undefined}
@@ -256,7 +282,7 @@ export default function Overview() {
         {/* Trends */}
         <LineChart
           className="w8"
-          title="Throughput over time"
+          title="Throughput Over Time"
           times={r.times}
           stacked
           series={[
@@ -266,7 +292,7 @@ export default function Overview() {
           format={rate}
           height={220}
         />
-        <Widget className="w4" title="Traffic by service" sub={`last ${range}`}>
+        <Widget className="w4" title="Traffic By Service" sub={`last ${range}`}>
           <Donut
             items={(dash?.by_service ?? []).slice(0, 7).map((g) => ({ key: g.key, label: g.key || '(no route)', value: g.bytes_in + g.bytes_out, color: svcColor(g.key) }))}
             format={bytes}
@@ -275,7 +301,8 @@ export default function Overview() {
 
         <LineChart
           className="w6"
-          title="Transactions by service"
+          title="Transactions By Service"
+          sub={`top ${TOP_SERIES} services`}
           times={axis}
           stacked
           series={svcKeys.map((k) => ({ name: k || '(no route)', color: svcColor(k), values: axis.map((ts) => cell.get(`${ts}|${k}`)?.count ?? 0) }))}
@@ -286,7 +313,7 @@ export default function Overview() {
         />
         <LineChart
           className="w6"
-          title="Transaction duration"
+          title="Transaction Duration"
           sub="HTTP requests and whole TCP / SSH sessions"
           times={axis}
           series={[
@@ -299,7 +326,7 @@ export default function Overview() {
         />
 
         {/* Top-N */}
-        <Widget className="w8" title="Top client IPs" right={<Link to="/transactions">Transactions</Link>}>
+        <Widget className="w8" title="Top Client IPs" right={<Link to="/transactions">Transactions</Link>}>
           <div className="table-wrap">
             <table>
               <thead>
@@ -329,11 +356,11 @@ export default function Overview() {
           </div>
         </Widget>
         <div className="w4 stack">
-        <Widget className="" title="Traffic by backend client" sub="served by agent">
-          <HBars items={(dash?.by_backend ?? []).map((g) => ({ key: g.key, label: g.key || '(none)', value: g.bytes_in + g.bytes_out, hint: `${g.key || '(none)'}: ${bytes(g.bytes_in + g.bytes_out)} · ${num(g.count)} transactions` }))} format={bytes} />
+        <Widget className="" title="Traffic By Backend Client" sub={`top ${TOP}, served by agent`}>
+          <HBars items={(dash?.by_backend ?? []).slice(0, TOP).map((g) => ({ key: g.key, label: g.key || '(none)', value: g.bytes_in + g.bytes_out, hint: `${g.key || '(none)'}: ${bytes(g.bytes_in + g.bytes_out)} · ${num(g.count)} transactions` }))} format={bytes} />
         </Widget>
 
-        <Widget className="" title="Transaction outcomes">
+        <Widget className="" title="Transaction Outcomes">
           <Donut
             items={(dash?.by_result ?? []).map((g) => ({ key: g.key, label: g.key.replace('_', ' '), value: g.count, color: result(g.key) }))}
             format={num}
@@ -343,25 +370,25 @@ export default function Overview() {
 
         </div>
 
-        <Widget className="w8" title="Activity by service" sub="transactions per time bucket">
+        <Widget className="w8" title="Activity By Service" sub={`top ${TOP_SERIES} services, transactions per time bucket`}>
           <Heatmap rows={svcKeys} times={heatTimes} value={heatValue} format={num} timeLabel={timeLabel} />
         </Widget>
-        <Widget className="w4" title="Traffic by protocol">
+        <Widget className="w4" title="Traffic By Protocol">
           <Donut items={(dash?.by_kind ?? []).map((g) => ({ key: g.key, value: g.bytes_in + g.bytes_out, color: kind(g.key) }))} format={bytes} />
         </Widget>
-        <Widget className="w6" title="Top host names / SNI">
-          <HBars items={(dash?.by_host ?? []).map((g) => ({ key: g.key, value: g.count, hint: `${g.key}: ${num(g.count)} · ${bytes(g.bytes_in + g.bytes_out)}` }))} format={num} empty="No HTTP or TLS host names." />
+        <Widget className="w6" title="Top Host Names / SNI">
+          <HBars items={(dash?.by_host ?? []).slice(0, TOP).map((g) => ({ key: g.key, value: g.count, hint: `${g.key}: ${num(g.count)} · ${bytes(g.bytes_in + g.bytes_out)}` }))} format={num} empty="No HTTP or TLS host names." />
         </Widget>
-        <Widget className="w6" title="HTTP status codes">
+        <Widget className="w6" title="HTTP Status Codes">
           <HBars
-            items={(dash?.by_status ?? []).map((g) => ({ key: g.key, value: g.count, color: g.key >= '500' ? 'var(--bad)' : g.key >= '400' ? 'var(--warn)' : undefined }))}
+            items={(dash?.by_status ?? []).slice(0, TOP).map((g) => ({ key: g.key, value: g.count, color: g.key >= '500' ? 'var(--bad)' : g.key >= '400' ? 'var(--warn)' : undefined }))}
             format={num}
             empty="No HTTP requests."
           />
         </Widget>
 
         {/* Live tables */}
-        <Widget className="w6" title="Services" right={<Link to="/services">All services</Link>}>
+        <Widget className="w6" title="Services" sub="busiest first">
           <div className="table-wrap">
             <table>
               <thead>
@@ -375,12 +402,13 @@ export default function Overview() {
                 </tr>
               </thead>
               <tbody>
-                {services?.map((s) => (
+                {topServices.map((s) => (
                   <tr key={s.id}>
                     <td>
-                      <span className="sw-sq" style={{ background: svcColor(s.name), marginRight: 8 }} />
-                      <Link to={`/services/${s.id}`}>{s.name}</Link>
-                      <div className="help">{s.algorithm}</div>
+                      <span className="nowrap" title={s.algorithm}>
+                        <span className="sw-sq" style={{ background: svcColor(s.name), marginRight: 8 }} />
+                        <Link to={`/services/${s.id}`}>{s.name}</Link>
+                      </span>
                     </td>
                     <td>
                       {s.instances.length === 0 ? (
@@ -406,10 +434,10 @@ export default function Overview() {
                 ))}
               </tbody>
             </table>
-            {services?.length === 0 && <Empty>No services yet.</Empty>}
+            {services?.length === 0 ? <Empty>No services yet.</Empty> : services && <TopOf shown={topServices.length} total={services.length} to="/services" label="All services" />}
           </div>
         </Widget>
-        <Widget className="w6" title="Connected tunnels" right={<Link to="/clients">All clients</Link>}>
+        <Widget className="w6" title="Connected Tunnels" sub="most traffic first">
           <div className="table-wrap">
             <table>
               <thead>
@@ -423,16 +451,13 @@ export default function Overview() {
                 </tr>
               </thead>
               <tbody>
-                {tunnels?.map((x) => (
+                {topTunnels.map((x) => (
                   <tr key={x.session_id}>
-                    <td>
+                    <td title={`${x.hostname} · ${x.os}/${x.arch} · agent v${x.agent_version}`}>
                       <Ident name={x.client_name} id={x.client_id} />
-                      <div className="help">
-                        {x.hostname} · {x.os}/{x.arch} · v{x.agent_version}
-                      </div>
                     </td>
-                    <td>
-                      {x.transport} · {x.data_mode === 'none' ? <Badge kind="warn">unencrypted</Badge> : x.data_mode}
+                    <td title={x.key_exchange ? `Handshake ${x.key_exchange} · ${x.cipher} · ${x.offload}` : undefined}>
+                      {x.transport} · {x.data_mode === 'none' ? <Badge kind="warn">data unencrypted</Badge> : x.data_mode}
                       {x.draining && <Badge kind="warn">draining</Badge>}
                       <div className="help">{x.peer}</div>
                     </td>
@@ -446,37 +471,34 @@ export default function Overview() {
                 ))}
               </tbody>
             </table>
-            {tunnels?.length === 0 && <Empty>No agent is connected.</Empty>}
+            {tunnels?.length === 0 ? <Empty>No agent is connected.</Empty> : tunnels && <TopOf shown={topTunnels.length} total={tunnels.length} to="/clients" label="All clients" />}
           </div>
         </Widget>
 
-        {services?.some((s) => s.instances.some((i) => !i.healthy)) && (
-          <Widget className="w12" title="Unhealthy backends">
+        {unhealthy.length > 0 && (
+          <Widget className="w12" title="Unhealthy Backends">
             <table>
               <tbody>
-                {services.flatMap((s) =>
-                  s.instances
-                    .filter((i) => !i.healthy)
-                    .map((i) => (
-                      <tr key={i.id}>
-                        <td>{s.name}</td>
-                        <td>
-                          <Ident name={i.client_name} id={i.client_id} />
-                        </td>
-                        <td>
-                          <HealthBadge healthy={false} />
-                        </td>
-                        <td style={{ color: 'var(--text-2)' }}>{i.last_error}</td>
-                      </tr>
-                    ))
-                )}
+                {unhealthy.slice(0, TOP).map(({ s, i }) => (
+                  <tr key={i.id}>
+                    <td>{s.name}</td>
+                    <td>
+                      <Ident name={i.client_name} id={i.client_id} />
+                    </td>
+                    <td>
+                      <HealthBadge healthy={false} />
+                    </td>
+                    <td style={{ color: 'var(--text-2)' }}>{i.last_error}</td>
+                  </tr>
+                ))}
               </tbody>
             </table>
+            <TopOf shown={Math.min(TOP, unhealthy.length)} total={unhealthy.length} to="/services" label="All services" />
           </Widget>
         )}
 
         {(dash?.by_result ?? []).some((g) => g.key !== 'ok' && g.key !== 'redirect') && (
-          <Widget className="w12" title="Failures by result" right={<Link to="/transactions">Investigate</Link>}>
+          <Widget className="w12" title="Failures By Result" right={<Link to="/transactions">Investigate</Link>}>
             <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
               {dash!.by_result
                 .filter((g) => g.key !== 'ok' && g.key !== 'redirect')

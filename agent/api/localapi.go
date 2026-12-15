@@ -5,18 +5,20 @@ package agent
 
 import (
 	"context"
+	"github.com/Data-in-Peta/tunnel-load-balancer/common/fastpath"
 	"github.com/Data-in-Peta/tunnel-load-balancer/common/proto"
 	"golang.org/x/crypto/bcrypt"
 	"os"
 
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/Data-in-Peta/tunnel-load-balancer/common/pki"
 	"io"
 	"net"
 	"net/http"
-	"strconv"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -190,6 +192,31 @@ func (a *Agent) localMux() http.Handler {
 		a.log.Info("settings changed via local API", "server", st.Server, "transport", st.Transport, "data_mode", st.DataMode, "name_changed", st.Name != nil)
 		j(w, 200, a.settings())
 	})
+	// Fast path (DPDK/VPP) on this host: the agent saves the choice in
+	// state_dir/fastpath/; the fast-path package's root helper applies it.
+	mux.HandleFunc("GET /tlb_api/v1/fastpath", func(w http.ResponseWriter, r *http.Request) {
+		j(w, 200, fastpath.GetView(fastpath.DataDir(a.cfg.StateDir)))
+	})
+	mux.HandleFunc("PUT /tlb_api/v1/fastpath", func(w http.ResponseWriter, r *http.Request) {
+		var v fastpath.Settings
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&v); err != nil {
+			fail(w, 400, err)
+			return
+		}
+		if v.Enabled && !fastpath.Installed() {
+			fail(w, 400, fmt.Errorf("the fast-path package is not installed on this host (tlb-fastpath bundle)"))
+			return
+		}
+		dir := fastpath.DataDir(a.cfg.StateDir)
+		saved, err := fastpath.Save(dir, v, fastpath.Inventory(fastpath.ReadStatus()), "agent:admin")
+		if err != nil {
+			fail(w, 400, err)
+			return
+		}
+		a.log.Info("fast-path settings saved via local API", "enabled", saved.Enabled, "pci", saved.PCI,
+			"address", saved.Address, "gateway", saved.Gateway, "workers", saved.Workers, "rx_queues", saved.RxQueues)
+		j(w, 200, fastpath.GetView(dir))
+	})
 	mux.HandleFunc("POST /tlb_api/v1/enroll", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Server string `json:"server"`
@@ -206,7 +233,8 @@ func (a *Agent) localMux() http.Handler {
 			fail(w, 400, err)
 			return
 		}
-		j(w, 200, map[string]string{"client_id": resp.ClientID, "client_name": resp.ClientName, "server": req.Server})
+		j(w, 200, map[string]any{"client_id": resp.ClientID, "client_name": resp.ClientName, "server": req.Server,
+			"pending": resp.Pending, "code": resp.Code})
 	})
 	mux.HandleFunc("GET /tlb_api/v1/identity", func(w http.ResponseWriter, r *http.Request) { j(w, 200, a.Identity()) })
 
@@ -233,7 +261,8 @@ func (a *Agent) localMux() http.Handler {
 			fail(w, 400, err)
 			return
 		}
-		j(w, 200, map[string]string{"name": req.Name, "client_id": resp.ClientID, "client_name": resp.ClientName})
+		j(w, 200, map[string]any{"name": req.Name, "client_id": resp.ClientID, "client_name": resp.ClientName,
+			"pending": resp.Pending, "code": resp.Code, "note": resp.Error})
 	})
 	mux.HandleFunc("PUT /tlb_api/v1/servers/{name}", func(w http.ResponseWriter, r *http.Request) {
 		var req ServerConfig
@@ -249,7 +278,7 @@ func (a *Agent) localMux() http.Handler {
 			}
 			name = strings.TrimSpace(strings.ToLower(req.Name))
 		}
-		if err := a.UpdateServer(name, strings.TrimSpace(req.Address), req.Transport); err != nil {
+		if err := a.UpdateServer(name, strings.TrimSpace(req.Address), req.Transport, req.Security); err != nil {
 			fail(w, 400, err)
 			return
 		}
@@ -257,7 +286,13 @@ func (a *Agent) localMux() http.Handler {
 		j(w, 200, map[string]string{"status": "reconnecting"})
 	})
 	mux.HandleFunc("DELETE /tlb_api/v1/servers/{name}", func(w http.ResponseWriter, r *http.Request) {
-		if err := a.RemoveServer(r.PathValue("name")); err != nil {
+		err := a.RemoveServer(r.PathValue("name"), r.URL.Query().Get("disable_services") == "1")
+		var oe *OrphanError
+		if errors.As(err, &oe) {
+			j(w, 409, map[string]any{"error": err.Error(), "orphans": oe.Services})
+			return
+		}
+		if err != nil {
 			fail(w, 400, err)
 			return
 		}
@@ -278,7 +313,7 @@ func (a *Agent) localMux() http.Handler {
 			fail(w, 400, err)
 			return
 		}
-		j(w, 200, map[string]string{"client_id": resp.ClientID, "client_name": resp.ClientName})
+		j(w, 200, map[string]any{"client_id": resp.ClientID, "client_name": resp.ClientName, "pending": resp.Pending, "code": resp.Code})
 	})
 	mux.HandleFunc("POST /tlb_api/v1/servers/{name}/{action}", func(w http.ResponseWriter, r *http.Request) {
 		if err := a.ServerAction(r.PathValue("name"), r.PathValue("action")); err != nil {

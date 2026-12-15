@@ -65,6 +65,9 @@ export const enc = encodeURIComponent
 // ---- types (subset of the API responses) ----
 
 export interface Tunnel {
+  cipher?: string
+  offload?: string
+  key_exchange?: string
   session_id: string
   client_id: string
   client_name: string
@@ -165,12 +168,34 @@ export interface Protocol {
   note?: string
 }
 
+/** An agent asking to join without an enrollment token. */
+export interface JoinRequest {
+  id: string
+  code: string
+  hostname: string
+  os: string
+  arch: string
+  peer: string
+  status: 'pending' | 'approved' | 'rejected'
+  client_id?: string
+  client_name?: string
+  detail?: string
+  decided_by?: string
+  created_at: number
+  seen_at: number
+  suggested_name: string
+  exists: boolean
+}
+
 export interface ServiceRequest {
   id: string
   client_id: string
   client_name: string
   service_name: string
-  kind: 'service' | 'grant'
+  /** service: new service; grant: join an existing one; ports: move the service to new public ports */
+  kind: 'service' | 'grant' | 'ports'
+  /** kind ports: the service's public ports now */
+  current?: { protocol: string; port: number }[]
   ports: { protocol: string; port: number }[]
   target: string
   ssh_user: string
@@ -267,6 +292,42 @@ export interface AuditEvent {
   detail: string
 }
 
+export interface AuditGroup {
+  key: string
+  count: number
+  denied: number
+}
+
+export interface AuditBucket {
+  ts: number
+  changes: number
+  denied: number
+  logins: number
+  connects: number
+  disconnects: number
+}
+
+/** /tlb_api/v1/audit/summary: the Security dashboard. */
+export interface AuditSummary {
+  step: number
+  since: number
+  truncated: boolean
+  totals: { events: number; changes: number; denied: number; logins: number; failed_logins: number; connects: number; disconnects: number; actors: number; source_ips: number }
+  series: AuditBucket[]
+  by_actor_kind: AuditGroup[]
+  by_change: AuditGroup[]
+  by_user: AuditGroup[]
+  by_denied_action: AuditGroup[]
+  by_denied_source: AuditGroup[]
+  by_reconnects: AuditGroup[]
+  recent_denied: AuditEvent[]
+  recent_changes: AuditEvent[]
+}
+
+/** actorKind: person, automatic (approvals by policy) or agent. */
+export const actorKind = (actor: string) =>
+  actor.startsWith('agent:') ? 'agent' : actor === 'auto' || actor === 'system' || actor === '' || actor.startsWith('auto:') || actor.startsWith('system:') ? 'automatic' : 'person'
+
 export interface User {
   id: string
   username: string
@@ -356,3 +417,11 @@ export function when(unix?: number): string {
 }
 
 export const rank: Record<Role, number> = { viewer: 1, operator: 2, admin: 3 }
+
+/** maxOf is Math.max over an array without spreading it into arguments
+ * (a spread of a long series overflows the call stack); 0 when empty. */
+export function maxOf(xs: readonly number[]): number {
+  let m = 0
+  for (const x of xs) if (x > m) m = x
+  return m
+}

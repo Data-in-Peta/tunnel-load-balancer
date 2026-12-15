@@ -109,28 +109,43 @@ func TestSlowStart(t *testing.T) {
 func TestIPPortModulo(t *testing.T) {
 	c := backends(1, 1, 1)
 	b := New()
-	// 10.0.0.1 = 167772161; + port 5 = 167772166; % 3 = 1
-	if p := b.Pick(IPPortModulo, c, "10.0.0.1:5", 0); p.ID != "b1" {
-		t.Fatalf("got %s, want b1", p.ID)
+	want := func(key string, n int) int {
+		v, _ := IPPortHash(key)
+		return int(v % uint64(n))
+	}
+	if p := b.Pick(IPPortModulo, c, "10.0.0.1:5", 0); p.ID != fmt.Sprintf("b%d", want("10.0.0.1:5", 3)) {
+		t.Fatalf("got %s", p.ID)
 	}
 	// same key, same backend
+	first := b.Pick(IPPortModulo, c, "10.0.0.1:5", 0).ID
 	for i := 0; i < 10; i++ {
-		if b.Pick(IPPortModulo, c, "10.0.0.1:5", 0).ID != "b1" {
+		if b.Pick(IPPortModulo, c, "10.0.0.1:5", 0).ID != first {
 			t.Fatal("not stable")
 		}
 	}
-	// a tunnel down: N = 2, 167772166 % 2 = 0
-	if p := b.Pick(IPPortModulo, []*Backend{c[0], c[2]}, "10.0.0.1:5", 0); p.ID != "b0" {
-		t.Fatalf("got %s after shrink, want b0", p.ID)
+	// a tunnel down: N = 2 and the mapping follows
+	two := []*Backend{c[0], c[2]}
+	if p := b.Pick(IPPortModulo, two, "10.0.0.1:5", 0); p != two[want("10.0.0.1:5", 2)] {
+		t.Fatalf("got %s after shrink", p.ID)
 	}
-	// even spread over many ports
-	got := map[string]int{}
-	for port := 1000; port < 4000; port++ {
-		got[b.Pick(IPPortModulo, c, fmt.Sprintf("192.0.2.9:%d", port), 0).ID]++
-	}
-	for id, n := range got {
-		if n != 1000 {
-			t.Fatalf("%s got %d of 3000", id, n)
+	// even spread for every N, also when the client uses only even ports
+	// (Linux connect()) - the old (IP + port) % N reached half of an even N
+	for _, n := range []int{2, 3, 4, 20, 97, 98} {
+		bs := make([]*Backend, n)
+		for i := range bs {
+			bs[i] = &Backend{ID: fmt.Sprintf("b%d", i), Weight: 1}
+		}
+		got := map[string]int{}
+		for port := 32768; port < 32768+2*400*n; port += 2 {
+			got[b.Pick(IPPortModulo, bs, fmt.Sprintf("192.0.2.9:%d", port), 0).ID]++
+		}
+		if len(got) != n {
+			t.Fatalf("N=%d: only %d instances used with even source ports", n, len(got))
+		}
+		for id, k := range got {
+			if k < 400/2 || k > 400*2 {
+				t.Fatalf("N=%d: %s got %d of %d, want about 400", n, id, k, 400*n)
+			}
 		}
 	}
 }

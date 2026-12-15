@@ -4,7 +4,7 @@
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
 import { del, enc, patch, post, when, type Role, type User } from '../api'
-import { Badge, Confirm, Modal, PageHead, useAction, useCan, useMe, usePoll } from '../components/ui'
+import { Badge, Confirm, IconBtn, Modal, PageHead, useAction, useCan, useMe, usePoll } from '../components/ui'
 import { PASSWORD_RULE, strongEnough } from './Account'
 
 export default function Users() {
@@ -20,7 +20,6 @@ export default function Users() {
   return (
     <div className="stack">
       <PageHead title="Users">
-        <Link to="/account">My account</Link>
         <button className="primary" onClick={() => setAdding(true)}>
           New user
         </button>
@@ -54,17 +53,15 @@ export default function Users() {
                 <td>{when(u.created_at)}</td>
                 <td>
                   {u.id !== me?.id && (
-                    <div className="row end">
-                      <button className="small" onClick={() => setResetting(u)}>
-                        Set password
-                      </button>
-                      <button className="small" onClick={() => run(() => patch(`/tlb_api/v1/users/${enc(u.id)}`, { disabled: !u.disabled }), u.disabled ? 'User enabled' : 'User disabled', reload)}>
-                        {u.disabled ? 'Enable' : 'Disable'}
-                      </button>
-                      <button className="small danger" onClick={() => setDeleting(u)}>
-                        Delete
-                      </button>
-                    </div>
+                    <span className="row-icons">
+                      <IconBtn icon="key" label={`Set a new password for ${u.username}`} onClick={() => setResetting(u)} />
+                      <IconBtn
+                        icon={u.disabled ? 'play' : 'pause'}
+                        label={u.disabled ? `Enable ${u.username}` : `Disable ${u.username}`}
+                        onClick={() => run(() => patch(`/tlb_api/v1/users/${enc(u.id)}`, { disabled: !u.disabled }), u.disabled ? 'User enabled' : 'User disabled', reload)}
+                      />
+                      <IconBtn icon="trash" label={`Delete ${u.username}`} onClick={() => setDeleting(u)} />
+                    </span>
                   )}
                 </td>
               </tr>
@@ -86,7 +83,7 @@ function UserForm({ onClose, onSaved }: { onClose: () => void; onSaved: () => vo
   const [v, setV] = useState<{ username: string; password: string; role: Role }>({ username: '', password: '', role: 'viewer' })
   return (
     <Modal
-      title="New user"
+      title="New User"
       onClose={onClose}
       actions={
         <>
@@ -125,7 +122,7 @@ function PasswordForm({ user, onClose }: { user: User; onClose: () => void }) {
   const [pw, setPw] = useState('')
   return (
     <Modal
-      title={`Set password for ${user.username}`}
+      title={`Set Password For ${user.username}`}
       onClose={onClose}
       actions={
         <>

@@ -381,3 +381,45 @@ func sameNames(c *x509.Certificate, names []string) bool {
 	}
 	return true
 }
+
+// PairCode is the short code an agent and a server both show for a join
+// request: it covers the server CA the agent saw and the agent's key, so a
+// machine in the middle (another CA or another key) shows a different code.
+func PairCode(caPin, keyPin string) string {
+	h := sha256.Sum256([]byte("tunnellb-pair/1\x00" + strings.ToLower(caPin) + "\x00" + strings.ToLower(keyPin)))
+	const alpha = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ" // no 0/O, 1/I
+	var b strings.Builder
+	for i := 0; i < 8; i++ {
+		if i == 4 {
+			b.WriteByte('-')
+		}
+		b.WriteByte(alpha[h[i]&31])
+	}
+	return b.String()
+}
+
+// CSRKeyPin parses a PEM CSR, checks its signature and returns its key's pin.
+func CSRKeyPin(csrPEM []byte) (string, error) {
+	blk, _ := pem.Decode(csrPEM)
+	if blk == nil || blk.Type != "CERTIFICATE REQUEST" {
+		return "", errors.New("not a PEM certificate request")
+	}
+	csr, err := x509.ParseCertificateRequest(blk.Bytes)
+	if err != nil {
+		return "", err
+	}
+	if err := csr.CheckSignature(); err != nil {
+		return "", err
+	}
+	return PublicKeyPin(csr.PublicKey)
+}
+
+// PublicKeyPin is the SPKI pin of a public key (same form as SPKIPin).
+func PublicKeyPin(pub any) (string, error) {
+	der, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(der)
+	return hex.EncodeToString(sum[:]), nil
+}

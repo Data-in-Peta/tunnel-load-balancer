@@ -1,0 +1,23 @@
+# Organization: Data in Peta
+# Author: Arpana Shrivastva
+[Unit]
+Description=TunnelLB fast path (VPP/DPDK on the public port, linux-cp tap for host services)
+Documentation=https://github.com/Data-in-Peta/tunnel-load-balancer
+After=network-online.target
+Wants=network-online.target
+Before=tunnellb-server.service
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/bin/dip/tunnellb/tunnellb-dataplane prestart
+ExecStart=/usr/local/lib/dip/tunnellb/vpp/bin/vpp -c /run/tunnellb-dataplane/startup.conf
+ExecStartPost=/usr/local/bin/dip/tunnellb/tunnellb-dataplane poststart
+ExecStopPost=/usr/local/bin/dip/tunnellb/tunnellb-dataplane stoppost
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=180
+LimitMEMLOCK=infinity
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

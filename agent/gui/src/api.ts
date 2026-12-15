@@ -11,9 +11,12 @@ export const setUnauthorizedHandler = (f: () => void) => (onUnauthorized = f)
 
 export class ApiError extends Error {
   status: number
-  constructor(status: number, message: string) {
+  /** the JSON body of the error reply, when there was one */
+  data?: Record<string, unknown>
+  constructor(status: number, message: string, data?: Record<string, unknown>) {
     super(message)
     this.status = status
+    this.data = data
   }
 }
 
@@ -25,7 +28,12 @@ export async function api<T = unknown>(method: string, path: string, body?: unkn
   if (resp.status === 401 && !path.startsWith('/gui/')) onUnauthorized()
   if (resp.status === 204) return undefined as T
   const data = (resp.headers.get('content-type') ?? '').includes('json') ? await resp.json() : await resp.text()
-  if (!resp.ok) throw new ApiError(resp.status, (typeof data === 'object' && data && 'error' in data ? String(data.error) : String(data)) || resp.statusText)
+  if (!resp.ok)
+    throw new ApiError(
+      resp.status,
+      (typeof data === 'object' && data && 'error' in data ? String(data.error) : String(data)) || resp.statusText,
+      typeof data === 'object' && data ? (data as Record<string, unknown>) : undefined
+    )
   return data as T
 }
 
@@ -41,6 +49,10 @@ export interface ServerStatus {
   enrolled: boolean
   paused: boolean
   transport?: string
+  cipher?: string
+  offload?: string
+  key_exchange?: string
+  security?: string
   data_mode?: string
   session_id?: string
   client_name?: string
@@ -56,6 +68,10 @@ export interface ServerStatus {
   services?: Record<string, string>
   active_streams: number
   cert_not_after?: number
+  /** join request without a token: waiting | rejected */
+  join?: string
+  /** pairing code, shown on the server's Requests page too */
+  pair_code?: string
 }
 
 /** The whole agent: overall state, every server; the top-level server
@@ -73,6 +89,7 @@ export interface ServerView {
   name: string
   address: string
   transport?: string
+  security?: string
   enrolled: boolean
   client_id?: string
   not_after?: number
@@ -142,3 +159,12 @@ export interface Check {
 }
 
 export const when = (u?: number) => (u ? new Date(u * 1000).toLocaleString() : '—')
+
+/** Tunnel encryption profiles (server/agent control channel is always post-quantum TLS). */
+export const SECURITY: { id: string; label: string; note: string; disabled?: boolean }[] = [
+  { id: 'none', label: 'Off · handshake only (fastest)', note: 'The handshake and control channel are always post-quantum encrypted; service data is sent unencrypted (lowest CPU).' },
+  { id: 'fast', label: 'On · fast cipher', note: 'Service data encrypted: X25519 + ML-KEM-768 key exchange; AES-128-GCM on AES hardware, else ChaCha20-Poly1305.' },
+  { id: 'pq1024', label: 'On · ML-KEM-1024', note: 'Service data encrypted with an ML-KEM-1024 key exchange (with P-384); same fast cipher.' },
+  { id: 'pq1024-aes256', label: 'On · AES-256 + ML-KEM-1024 (IPsec, coming)', note: 'Needs the IPsec/ESP tunnel type of the fast path: not available yet.', disabled: true }
+]
+export const securityLabel = (id?: string) => SECURITY.find((x) => x.id === (id || 'none'))?.label ?? id ?? ''

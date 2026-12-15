@@ -18,7 +18,7 @@ fi
 # Admin password for the default user (kept for root only).
 ADMIN_PW_FILE=/root/.clickhouse-admin-password
 if [ ! -s "$ADMIN_PW_FILE" ]; then
-  umask 077; head -c 24 /dev/urandom | base64 | tr -d '/+=' | head -c 32 > "$ADMIN_PW_FILE"
+  (umask 077; head -c 24 /dev/urandom | base64 | tr -d '/+=' | head -c 32 > "$ADMIN_PW_FILE")
 fi
 HASH=$(tr -d '\n' < "$ADMIN_PW_FILE" | sha256sum | cut -d' ' -f1)
 rm -f /etc/clickhouse-server/users.d/default-password.xml
@@ -71,9 +71,11 @@ curl -s 127.0.0.1:8123/ping
 
 # TunnelLB: own TCP-route range clear of ClickHouse's 9000, then the log-db.
 sed -i 's/^\(  tcp_port_min:\).*/\1 9010/' /etc/tunnellb/server.yaml
-CH_ADMIN_PASSWORD="$(cat "$ADMIN_PW_FILE")" /usr/local/bin/dip/tunnellb/setup_logdb.sh --url http://127.0.0.1:8123
+LOGDB="$(dirname "$(readlink -f "$0")")/setup_logdb.sh"
+[ -f "$LOGDB" ] || LOGDB=/usr/local/bin/dip/tunnellb/setup_logdb.sh
+CH_ADMIN_PASSWORD="$(cat "$ADMIN_PW_FILE")" bash "$LOGDB" --url http://127.0.0.1:8123
 systemctl restart tunnellb-server
 sleep 4
-journalctl -u tunnellb-server -n 40 --no-pager -o cat | grep -oE '"msg":"(log-db[^"]*|audit trail moved[^"]*|log_db[^"]*)"[^}]*' | tail -3
+journalctl -u tunnellb-server -n 40 --no-pager -o cat | grep -oE '"msg":"(log-db[^"]*|audit trail moved[^"]*|log_db[^"]*)"[^}]*' | tail -3 || true
 echo "--- listening:"; ss -lntp | grep -E "clickhouse" | awk '{print $4}' | sort -u | tr '\n' ' '; echo
 echo "--- memory:"; ps -o rss=,cmd= -C clickhouse-server | awk '{printf "clickhouse rss %.0f MB\n",$1/1024}'; free -h | sed -n 2p

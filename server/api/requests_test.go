@@ -102,7 +102,7 @@ func (a *agentRun) service(name string) string {
 // asking for other ports is refused; one asking for none joins by request;
 // a client with an auto-approve range needs no approval.
 func TestAgentDefinedServices(t *testing.T) {
-	e := startServer(t)
+	e := startServer(t, func(c *server.Config) { c.Tunnel.ManualServiceTokens = true })
 	var up atomic.Bool
 	up.Store(true)
 	be := backend(t, "A", &up)
@@ -285,4 +285,79 @@ func TestLogStoreSwitch(t *testing.T) {
 	if b := apiGet(t, e, "/tlb_api/v1/settings/logstore"); !strings.Contains(b, `"audit_days": 60`) {
 		t.Fatalf("retention not kept: %s", b)
 	}
+}
+
+// By default the server sends an approved service's token to the agent: no
+// copying, the service is served right after approval.
+func TestServiceTokenAutoDelivered(t *testing.T) {
+	e := startServer(t)
+	var up atomic.Bool
+	up.Store(true)
+	be := backend(t, "A", &up)
+	httpPort := freePort(t)
+	_, tok := e.client(t, "site-auto", "encrypt")
+	a := e.runAgent(t, tok, []agent.ServiceConfig{{Name: "auto", Target: strings.TrimPrefix(be.URL, "http://"),
+		Endpoints: []proto.Endpoint{{Protocol: "http", Port: httpPort}}}})
+	var reqs []map[string]any
+	waitFor(t, "pending request", 10*time.Second, func() bool {
+		json.Unmarshal([]byte(apiGet(t, e, "/tlb_api/v1/requests?status=pending")), &reqs)
+		return len(reqs) == 1
+	})
+	if code, b := apiDo(t, e, "POST", "/tlb_api/v1/requests/"+reqs[0]["id"].(string)+"/approve", ""); code != 200 {
+		t.Fatalf("approve: %d %s", code, b)
+	}
+	waitFor(t, "served with the delivered token", 15*time.Second, func() bool {
+		return strings.HasPrefix(a.service("auto"), "accepted") && a.tokenState("auto") == "verified"
+	})
+	waitFor(t, "HTTP 200 through the tunnel", 15*time.Second, func() bool {
+		body, code := get(t, addr(httpPort), "x", "/")
+		return code == 200 && strings.Contains(body, "A")
+	})
+}
+
+// The only agent serving a service changes its public ports: a "ports"
+// request; approving it moves the service. A second agent asking for other
+// ports is told to use another name.
+func TestServicePortChange(t *testing.T) {
+	e := startServer(t)
+	var up atomic.Bool
+	up.Store(true)
+	be := backend(t, "P", &up)
+	p1, p2, p3 := freePort(t), freePort(t), freePort(t)
+	_, tok := e.client(t, "mover", "encrypt")
+	a := e.runAgent(t, tok, []agent.ServiceConfig{{Name: "mv", Target: strings.TrimPrefix(be.URL, "http://"),
+		Endpoints: []proto.Endpoint{{Protocol: "http", Port: p1}}}})
+	approveOne := func(kind string) {
+		t.Helper()
+		var reqs []map[string]any
+		waitFor(t, kind+" request", 10*time.Second, func() bool {
+			json.Unmarshal([]byte(apiGet(t, e, "/tlb_api/v1/requests?status=pending")), &reqs)
+			return len(reqs) == 1 && reqs[0]["kind"] == kind
+		})
+		if code, b := apiDo(t, e, "POST", "/tlb_api/v1/requests/"+reqs[0]["id"].(string)+"/approve", ""); code != 200 {
+			t.Fatalf("approve %s: %d %s", kind, code, b)
+		}
+	}
+	approveOne("service")
+	waitFor(t, "served on the first port", 15*time.Second, func() bool { _, c := get(t, addr(p1), "x", "/"); return c == 200 })
+
+	svcs := a.a.Services()
+	svcs[0].Endpoints = []proto.Endpoint{{Protocol: "http", Port: p2}}
+	if err := a.a.SetServices(svcs); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "agent waits for the port change", 10*time.Second, func() bool { return strings.Contains(a.service("mv"), "new public ports") })
+	approveOne("ports")
+	waitFor(t, "served on the new port", 15*time.Second, func() bool { _, c := get(t, addr(p2), "x", "/"); return c == 200 })
+	waitFor(t, "old port closed", 10*time.Second, func() bool { _, c := get(t, addr(p1), "x", "/"); return c == 0 })
+
+	// Another agent joins mv, then asks for other ports: refused with a hint.
+	_, tok2 := e.client(t, "other", "encrypt")
+	b := e.runAgent(t, tok2, []agent.ServiceConfig{{Name: "mv", Target: strings.TrimPrefix(be.URL, "http://")}})
+	approveOne("grant")
+	waitFor(t, "second agent joined", 10*time.Second, func() bool { return strings.HasPrefix(b.service("mv"), "accepted") })
+	svcs = b.a.Services()
+	svcs[0].Endpoints = []proto.Endpoint{{Protocol: "http", Port: p3}}
+	b.a.SetServices(svcs)
+	waitFor(t, "rename hint", 10*time.Second, func() bool { return strings.Contains(b.service("mv"), "give it another name") })
 }

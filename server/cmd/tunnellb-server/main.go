@@ -11,9 +11,11 @@ import (
 	"encoding/base64"
 	"flag"
 	"fmt"
+	"github.com/Data-in-Peta/tunnel-load-balancer/common/brand"
 	"log/slog"
 	"os"
 	"os/signal"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -42,6 +44,7 @@ common flags:
 
 func main() {
 	if len(os.Args) < 2 {
+		brand.Banner(os.Stderr, "tunnellb-server "+server.Version)
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
 	}
@@ -54,7 +57,7 @@ func main() {
 	fs.Parse(args)
 
 	if cmd == "version" {
-		fmt.Println("tunnellb-server", server.Version)
+		brand.Banner(os.Stdout, "tunnellb-server "+server.Version+" ("+runtime.GOOS+"/"+runtime.GOARCH+")")
 		return
 	}
 	cfg, err := loadCfg(*cfgPath)
@@ -179,6 +182,7 @@ func main() {
 		defer s.Close()
 		fmt.Println(s.CA().Pin())
 	default:
+		brand.Banner(os.Stderr, "tunnellb-server "+server.Version)
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
 	}
@@ -204,7 +208,8 @@ func setPassword(st *store.Store, user, pw, role string) error {
 	if err != nil {
 		return err
 	}
-	u.PwHash, u.Disabled = h, false
+	// Set by root on this machine: deliberate, no forced change at sign-in.
+	u.PwHash, u.Disabled, u.MustChange = h, false, false
 	return st.UpdateUser(u)
 }
 

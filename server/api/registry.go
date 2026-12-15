@@ -46,6 +46,8 @@ type session struct {
 	writeMu     sync.Mutex
 	mode        string
 	transport   string
+	cipher      string // negotiated TLS cipher of the control session (QUIC or TLS)
+	kex         string // negotiated key-exchange group
 	hello       proto.Hello
 	peer        string
 	connectedAt time.Time

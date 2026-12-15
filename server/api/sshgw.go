@@ -125,7 +125,7 @@ func (sg *sshGateway) serveConn(ctx context.Context, c net.Conn, ep *endpoint) {
 				continue
 			}
 			go ssh.DiscardRequests(creqs)
-			go sg.g.relay(ctx, ch, remote, ep.svc, "ssh", sc.User())
+			go sg.g.relay(ctx, ch, remote, sc.LocalAddr().String(), ep.svc, "ssh", sc.User())
 		case "session":
 			ch, creqs, err := nc.Accept()
 			if err != nil {

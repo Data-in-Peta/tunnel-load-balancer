@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
@@ -20,6 +21,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/Data-in-Peta/tunnel-load-balancer/common/cryptoinfo"
 	"github.com/Data-in-Peta/tunnel-load-balancer/common/pki"
 	"github.com/Data-in-Peta/tunnel-load-balancer/common/proto"
 )
@@ -62,17 +64,21 @@ type ServerConfig struct {
 	Name      string `yaml:"name" json:"name"`                               // local label, e.g. primary, dr, mumbai
 	Address   string `yaml:"address" json:"address"`                         // host:port of its tunnel listener
 	Transport string `yaml:"transport,omitempty" json:"transport,omitempty"` // "" = the agent default
+	// Security: encryption profile of the tunnel to this server, chosen when
+	// the agent registers ("" / fast = fastest; pq1024 = ML-KEM-1024 key
+	// exchange). See cryptoinfo.Profiles.
+	Security string `yaml:"security,omitempty" json:"security,omitempty"`
 }
 
 // ServiceConfig is one local service the agent may publish.
 type ServiceConfig struct {
-	Name   string            `yaml:"name" json:"name"`
-	Target string            `yaml:"target" json:"target"`
+	Name   string `yaml:"name" json:"name"`
+	Target string `yaml:"target" json:"target"`
 	// Disabled keeps the service configured but unpublished: it is not
 	// registered with any server and its streams are refused.
-	Disabled bool `yaml:"disabled,omitempty" json:"disabled"`
-	Weight int               `yaml:"weight,omitempty" json:"weight,omitempty"`
-	Labels map[string]string `yaml:"labels,omitempty" json:"labels,omitempty"`
+	Disabled bool              `yaml:"disabled,omitempty" json:"disabled"`
+	Weight   int               `yaml:"weight,omitempty" json:"weight,omitempty"`
+	Labels   map[string]string `yaml:"labels,omitempty" json:"labels,omitempty"`
 	// Servers publishing this service (names from Config.Servers); empty =
 	// every server. Several servers give the service several public entry
 	// points (HA); one server per service gives each its own public IP.
@@ -122,7 +128,7 @@ func DefaultStateDir() string {
 
 // LoadConfig reads the YAML configuration.
 func LoadConfig(path string) (*Config, error) {
-	c := &Config{Transport: "auto", DataMode: proto.ModeEncrypt, StateDir: DefaultStateDir(), LogLevel: "info"}
+	c := &Config{Transport: "auto", DataMode: proto.ModeNone, StateDir: DefaultStateDir(), LogLevel: "info"}
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -201,6 +207,9 @@ func (c *Config) Validate() error {
 		default:
 			return fmt.Errorf("server %s: transport must be auto, quic or tls", s.Name)
 		}
+		if _, err := cryptoinfo.NormProfile(s.Security); err != nil {
+			return fmt.Errorf("server %s: %v", s.Name, err)
+		}
 	}
 	switch c.Transport {
 	case "", "auto", "quic", "tls":
@@ -260,9 +269,32 @@ func (c *Config) Save(path string) error {
 	// 0600: the file holds service tokens and the SSH gateway hash.
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		if errors.Is(err, fs.ErrPermission) {
+			// Installed agents run as their own user in a root-owned
+			// directory (/etc/tunnellb is shared with the server): no temp
+			// file there, but the agent owns the file itself.
+			return rewriteInPlace(path, b)
+		}
 		return err
 	}
 	return os.Rename(tmp, path)
+}
+
+// rewriteInPlace replaces an existing file's content, keeping its owner and mode.
+func rewriteInPlace(path string, b []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 // AgentName is the configured name, or the host name.
@@ -332,6 +364,7 @@ func EnrollServer(ctx context.Context, cfg *Config, name, token string) (*proto.
 	}
 	tc := &tls.Config{
 		MinVersion:         tls.VersionTLS13,
+		CurvePreferences:   cryptoinfo.PQGroups,
 		NextProtos:         []string{proto.ALPNEnroll},
 		ServerName:         host,
 		InsecureSkipVerify: true, // replaced by the pinned verification below
@@ -390,7 +423,7 @@ func writeFile(path string, b []byte, mode os.FileMode) error {
 func (c *Config) loadIdentity(server string) (tls.Certificate, *x509.Certificate, *x509.CertPool, error) {
 	cert, err := tls.LoadX509KeyPair(c.certPath(server), c.keyPath(server))
 	if err != nil {
-		return cert, nil, nil, fmt.Errorf("not enrolled with server %s (import its token): %w", server, err)
+		return cert, nil, nil, fmt.Errorf("not enrolled with server %s (Re-enroll asks it to let this machine join): %w", server, err)
 	}
 	leaf, err := x509.ParseCertificate(cert.Certificate[0])
 	if err != nil {

@@ -163,3 +163,103 @@ function fallbackCopy(v: string) {
   t.remove()
   return ok
 }
+
+// ---- message and confirm dialogs (replace window.alert / window.confirm) ----
+
+export type DialogKind = 'info' | 'success' | 'warning' | 'error' | 'confirm'
+
+export interface DialogOpts {
+  kind?: DialogKind
+  title?: string
+  text: ReactNode
+  /** confirm: label of the OK button (default "OK") */
+  ok?: string
+  /** confirm: label of the cancel button (default "Cancel") */
+  cancel?: string
+  /** confirm: the OK button is red (destructive action) */
+  danger?: boolean
+}
+
+type Pending = DialogOpts & { id: number; resolve: (yes: boolean) => void }
+
+let enqueue: ((p: Pending) => void) | null = null
+let seq = 0
+
+/** showDialog opens a message or confirm dialog; resolves true on OK. */
+export function showDialog(o: DialogOpts): Promise<boolean> {
+  return new Promise((resolve) => {
+    const p = { ...o, id: ++seq, resolve }
+    if (enqueue) enqueue(p)
+    else resolve(o.kind === 'confirm' ? window.confirm(String(o.text)) : (window.alert(String(o.text)), true))
+  })
+}
+
+export const confirmDialog = (title: string, text: ReactNode, o: { ok?: string; danger?: boolean } = {}) =>
+  showDialog({ kind: 'confirm', title, text, ...o })
+export const errorDialog = (text: ReactNode, title = 'Something went wrong') => showDialog({ kind: 'error', title, text })
+export const warnDialog = (text: ReactNode, title = 'Warning') => showDialog({ kind: 'warning', title, text })
+export const infoDialog = (text: ReactNode, title = 'Information') => showDialog({ kind: 'info', title, text })
+
+const KIND_TITLE: Record<DialogKind, string> = { info: 'Information', success: 'Done', warning: 'Warning', error: 'Something went wrong', confirm: 'Please confirm' }
+const KIND_ICON: Record<DialogKind, string> = {
+  info: 'M12 8h.01M11 12h1v5h1',
+  success: 'M5 12.5l4.5 4.5L19 7.5',
+  warning: 'M12 9v4M12 17h.01',
+  error: 'M9 9l6 6M15 9l-6 6',
+  confirm: 'M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6v.6M12 17h.01'
+}
+
+/** DialogHost renders queued dialogs, one at a time; mount it once per app. */
+export function DialogHost() {
+  const [queue, setQueue] = useState<Pending[]>([])
+  useEffect(() => {
+    enqueue = (p) => setQueue((q) => [...q, p])
+    return () => {
+      enqueue = null
+    }
+  }, [])
+  const cur = queue[0]
+  const done = useCallback(
+    (yes: boolean) => {
+      if (!cur) return
+      cur.resolve(yes)
+      setQueue((q) => q.slice(1))
+    },
+    [cur]
+  )
+  if (!cur) return null
+  const kind = cur.kind ?? 'info'
+  const isConfirm = kind === 'confirm'
+  return (
+    <Modal
+      key={cur.id}
+      title={cur.title ?? KIND_TITLE[kind]}
+      onClose={() => done(false)}
+      sticky={isConfirm}
+      actions={
+        isConfirm ? (
+          <>
+            <button onClick={() => done(false)}>{cur.cancel ?? 'Cancel'}</button>
+            <button className={cur.danger ? 'danger' : 'primary'} autoFocus onClick={() => done(true)}>
+              {cur.ok ?? 'OK'}
+            </button>
+          </>
+        ) : (
+          <button className="primary" autoFocus onClick={() => done(true)}>
+            OK
+          </button>
+        )
+      }
+    >
+      <div className={'dlg-msg ' + kind}>
+        <span className="dlg-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24">
+            <circle cx="12" cy="12" r="9.5" />
+            <path d={KIND_ICON[kind]} />
+          </svg>
+        </span>
+        <div className="dlg-text">{cur.text}</div>
+      </div>
+    </Modal>
+  )
+}

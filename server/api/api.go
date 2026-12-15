@@ -28,6 +28,8 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
+	"github.com/Data-in-Peta/tunnel-load-balancer/common/cryptoinfo"
+	"github.com/Data-in-Peta/tunnel-load-balancer/common/pki"
 	"github.com/Data-in-Peta/tunnel-load-balancer/common/proto"
 	"github.com/Data-in-Peta/tunnel-load-balancer/server/api/lb"
 	"github.com/Data-in-Peta/tunnel-load-balancer/server/api/store"
@@ -83,6 +85,11 @@ func (s *Server) serveAPI(ctx context.Context) error {
 	h("PUT /tlb_api/v1/settings/logstore", "admin", s.apiPutLogStore)
 	h("POST /tlb_api/v1/settings/logstore/test", "admin", s.apiTestLogStore)
 	h("POST /tlb_api/v1/settings/logstore/reset", "admin", s.apiResetLogStore)
+	h("GET /tlb_api/v1/settings/lb", "admin", s.apiGetLBSettings)
+	h("PUT /tlb_api/v1/settings/lb", "admin", s.apiPutLBSettings)
+	h("POST /tlb_api/v1/settings/lb/apply", "admin", s.apiApplyLBAlgorithm)
+	h("GET /tlb_api/v1/settings/fastpath", "admin", s.apiGetFastpath)
+	h("PUT /tlb_api/v1/settings/fastpath", "admin", s.apiPutFastpath)
 
 	h("GET /tlb_api/v1/clients", "viewer", s.apiListClients)
 	h("POST /tlb_api/v1/clients", "admin", s.apiCreateClient)
@@ -98,6 +105,10 @@ func (s *Server) serveAPI(ctx context.Context) error {
 	h("GET /tlb_api/v1/enrollments", "operator", s.apiListEnrollments)
 	h("POST /tlb_api/v1/enrollments", "operator", s.apiCreateEnrollment)
 	h("DELETE /tlb_api/v1/enrollments/{id}", "operator", s.apiDeleteEnrollment)
+	h("GET /tlb_api/v1/join-requests", "viewer", s.apiListJoins)
+	h("POST /tlb_api/v1/join-requests/{id}/approve", "admin", s.apiApproveJoin)
+	h("POST /tlb_api/v1/join-requests/{id}/reject", "admin", s.apiRejectJoin)
+	h("DELETE /tlb_api/v1/join-requests/{id}", "admin", s.apiDeleteJoin)
 
 	h("GET /tlb_api/v1/services", "viewer", s.apiListServices)
 	h("POST /tlb_api/v1/services", "admin", s.apiCreateService)
@@ -138,6 +149,7 @@ func (s *Server) serveAPI(ctx context.Context) error {
 	h("DELETE /tlb_api/v1/ip-rules/{id}", "admin", s.apiDeleteIPRule)
 
 	h("GET /tlb_api/v1/audit", "operator", s.apiAudit)
+	h("GET /tlb_api/v1/audit/summary", "operator", s.apiAuditSummary)
 	mux.Handle("GET /metrics", s.apiHandler("viewer", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 		s.writeMetrics(w)
@@ -216,6 +228,14 @@ func (s *Server) apiHandler(minRole string, fn handlerFunc) http.Handler {
 				writeJSON(w, 401, map[string]string{"error": "invalid or expired token"})
 				return
 			}
+			// GUI sessions end after GUIIdleTimeout without any request (a
+			// closed or sleeping tab); the GUI itself signs out an open tab
+			// left without user activity for as long.
+			if viaCookie && time.Since(time.Unix(max(t.LastUsed, t.CreatedAt), 0)) > GUIIdleTimeout {
+				s.st.DeleteToken(t.ID)
+				writeJSON(w, 401, map[string]string{"error": "session ended after 60 minutes without activity"})
+				return
+			}
 			if roleRank[u.Role] < roleRank[minRole] {
 				s.audit(u.Username, "api.denied", "", r.Method+" "+r.URL.Path, clientIP(r), "denied", "role "+u.Role)
 				writeJSON(w, 403, map[string]string{"error": "requires role " + minRole})
@@ -269,6 +289,9 @@ type authUser struct {
 }
 
 const sessionCookie = "tlb_session"
+
+// GUIIdleTimeout ends a GUI session left without activity this long.
+const GUIIdleTimeout = 60 * time.Minute
 
 // csrfFor derives the CSRF token bound to a session secret.
 func csrfFor(secret string) string {
@@ -482,6 +505,7 @@ func (s *Server) apiStatus(w http.ResponseWriter, r *http.Request) (any, error) 
 		"quic":                !s.cfg.Tunnel.DisableQUIC,
 		"plain_listen":        s.lis().PlainListen,
 		"public_names":        s.cfg.PublicNames,
+		"public_host":         s.publicHost(),
 		"clients_total":       len(clients),
 		"tunnels":             len(s.reg.sessionList()),
 		"services":            len(svcs),
@@ -513,6 +537,7 @@ func (s *Server) apiSystem(w http.ResponseWriter, r *http.Request) (any, error) 
 	}
 	out["data_dir"] = s.cfg.DataDir
 	out["node"] = s.cfg.Node
+	out["crypto"] = cryptoinfo.Detect()
 	if ls := s.logStore(); ls != nil {
 		out["logdb"] = ls.Status()
 	}
@@ -575,6 +600,9 @@ type tunnelView struct {
 	Hostname    string  `json:"hostname"`
 	OS          string  `json:"os"`
 	Arch        string  `json:"arch"`
+	Cipher      string  `json:"cipher,omitempty"`
+	Offload     string  `json:"offload,omitempty"` // how this server accelerates that cipher
+	KeyExchange string  `json:"key_exchange,omitempty"`
 }
 
 func viewSession(se *session) *tunnelView {
@@ -583,7 +611,8 @@ func viewSession(se *session) *tunnelView {
 		PlainReady: se.plainSession() != nil, Peer: se.peer, ConnectedAt: se.connectedAt.Unix(),
 		LastSeen: se.lastSeen.Load() / 1e9, RTTMS: float64(se.rttNanos.Load()) / 1e6, Streams: se.streams.Load(),
 		BytesIn: se.bytesIn.Load(), BytesOut: se.bytesOut.Load(), Draining: se.draining.Load(),
-		Agent: se.hello.AgentVersion, Hostname: se.hello.Hostname, OS: se.hello.OS, Arch: se.hello.Arch}
+		Agent: se.hello.AgentVersion, Hostname: se.hello.Hostname, OS: se.hello.OS, Arch: se.hello.Arch, Cipher: se.cipher,
+		Offload: cryptoinfo.TunnelOffload(se.cipher), KeyExchange: se.kex}
 }
 
 type clientView struct {
@@ -822,6 +851,146 @@ func (s *Server) apiCreateEnrollment(w http.ResponseWriter, r *http.Request) (an
 		"token": FormatToken(e.ID, secret, s.ca.Pin())}, nil
 }
 
+// ---- join requests (agents asking to join without a token) ----------------------------
+
+func (s *Server) apiListJoins(w http.ResponseWriter, r *http.Request) (any, error) {
+	type view struct {
+		*store.JoinRequest
+		ClientName string `json:"client_name,omitempty"`
+		Suggested  string `json:"suggested_name"` // client name proposed for approval
+		Exists     bool   `json:"exists"`         // a client with that name exists
+	}
+	js, err := s.st.ListJoinRequests(r.URL.Query().Get("status"))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]view, 0, len(js))
+	for _, j := range js {
+		v := view{JoinRequest: j, Suggested: joinName(j.Hostname)}
+		if c, err := s.st.GetClient(j.ClientID); err == nil && j.ClientID != "" {
+			v.ClientName = c.Name
+		}
+		_, err := s.st.GetClient(v.Suggested)
+		v.Exists = err == nil
+		out = append(out, v)
+	}
+	return out, nil
+}
+
+var joinNameClean = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
+
+// joinName proposes a client name from the agent's host name.
+func joinName(host string) string {
+	n := strings.Trim(joinNameClean.ReplaceAllString(strings.ToLower(host), "-"), "-._")
+	if n == "" {
+		n = "agent"
+	}
+	if len(n) > 63 {
+		n = n[:63]
+	}
+	return n
+}
+
+func (s *Server) apiApproveJoin(w http.ResponseWriter, r *http.Request) (any, error) {
+	var req struct {
+		Name         string   `json:"name"`
+		Replace      bool     `json:"replace"` // give an existing client of that name this new identity
+		AllowedModes []string `json:"allowed_modes"`
+		AutoPorts    string   `json:"auto_ports"`
+	}
+	if err := decode(r, &req); err != nil {
+		return nil, err
+	}
+	j, err := s.st.GetJoinRequest(r.PathValue("id"))
+	if err != nil {
+		return nil, notFoundErr("join request")
+	}
+	if j.Status != "pending" {
+		return nil, conflict("request is %s already", j.Status)
+	}
+	if req.Name == "" {
+		req.Name = joinName(j.Hostname)
+	}
+	if !nameRe.MatchString(req.Name) {
+		return nil, badRequest("name must match %s", nameRe)
+	}
+	req.AutoPorts = strings.ReplaceAll(req.AutoPorts, " ", "")
+	if _, err := parsePortSet(req.AutoPorts); err != nil {
+		return nil, badRequest("auto_ports: %v", err)
+	}
+	if len(req.AllowedModes) > 0 {
+		if err := validModes(req.AllowedModes); err != nil {
+			return nil, err
+		}
+	}
+	cl, err := s.st.GetClient(req.Name)
+	switch {
+	case err == nil && !req.Replace:
+		return nil, conflict("a client named %s exists: choose another name, or replace its identity", req.Name)
+	case err == nil:
+		if cl.Status == "disabled" {
+			return nil, conflict("client %s is disabled", cl.Name)
+		}
+	default:
+		cl = &store.Client{Name: req.Name, Platform: j.OS, AllowedModes: req.AllowedModes}
+		if err := s.st.CreateClient(cl); err != nil {
+			return nil, err
+		}
+		if req.AutoPorts != "" {
+			cl.AutoPorts = req.AutoPorts
+			if err := s.st.UpdateClientPolicy(cl); err != nil {
+				return nil, err
+			}
+		}
+		s.auditReq(r, "client.create", "client", cl.ID, cl.Name+" (join request "+j.ID+")")
+	}
+	cert, certPEM, err := s.ca.SignClientCSR([]byte(j.CSR), cl.ID, s.cfg.Tunnel.ClientCertTTL)
+	if err != nil {
+		return nil, badRequest("bad CSR: %v", err)
+	}
+	if cl.CertSerial != "" {
+		s.st.RevokeSerials(cl) // a new identity replaces the old one
+	}
+	if err := s.st.SetClientCert(cl.ID, pki.SerialHex(cert), cert.NotAfter.Unix(), 0); err != nil {
+		return nil, err
+	}
+	s.st.SetClientStatus(cl.ID, "active")
+	s.st.TouchClient(cl.ID, j.Hostname, j.OS, j.Arch, "", j.Peer)
+	if err := s.st.DecideJoinRequest(j.ID, "approved", cl.ID, string(certPEM), "", actor(r)); err != nil {
+		return nil, conflict("%v", err)
+	}
+	s.auditReq(r, "client.join_approve", "client", cl.ID, "join request "+j.ID+" host "+j.Hostname+" code "+j.Code+" serial "+pki.SerialHex(cert))
+	if err := s.Reload(); err != nil {
+		return nil, err
+	}
+	cl, _ = s.st.GetClient(cl.ID)
+	return s.clientView(cl), nil
+}
+
+func (s *Server) apiRejectJoin(w http.ResponseWriter, r *http.Request) (any, error) {
+	var req struct {
+		Reason string `json:"reason"`
+	}
+	if err := decode(r, &req); err != nil {
+		return nil, err
+	}
+	id := r.PathValue("id")
+	if err := s.st.DecideJoinRequest(id, "rejected", "", "", trunc(req.Reason, 200), actor(r)); err != nil {
+		return nil, conflict("%v", err)
+	}
+	s.auditReq(r, "client.join_reject", "join_request", id, req.Reason)
+	return nil, nil
+}
+
+func (s *Server) apiDeleteJoin(w http.ResponseWriter, r *http.Request) (any, error) {
+	id := r.PathValue("id")
+	if err := s.st.DeleteJoinRequest(id); err != nil {
+		return nil, notFoundErr("join request")
+	}
+	s.auditReq(r, "client.join_forget", "join_request", id, "")
+	return nil, nil
+}
+
 func (s *Server) apiDeleteEnrollment(w http.ResponseWriter, r *http.Request) (any, error) {
 	id := r.PathValue("id")
 	if err := s.st.DeleteEnrollment(id); err != nil {
@@ -1013,7 +1182,7 @@ func (s *Server) apiCreateService(w http.ResponseWriter, r *http.Request) (any, 
 	if p.Name == nil {
 		return nil, badRequest("name is required")
 	}
-	v := store.DefaultService(*p.Name)
+	v := s.newService(*p.Name)
 	if p.Protocol != nil && *p.Protocol == "http" && p.HealthType == nil {
 		v.HealthType = "http"
 	}
@@ -1094,7 +1263,7 @@ func (s *Server) apiPutGrant(w http.ResponseWriter, r *http.Request) (any, error
 	if err != nil {
 		return nil, notFoundErr("client")
 	}
-	g := &store.Grant{ServiceID: v.ID, ClientID: c.ID, Weight: 1, Enabled: true}
+	g := &store.Grant{ServiceID: v.ID, ClientID: c.ID, Weight: 0, Enabled: true}
 	isNew := true
 	if old, err := s.st.GetGrant(v.ID, c.ID); err == nil {
 		g, isNew = old, false
@@ -1111,8 +1280,8 @@ func (s *Server) apiPutGrant(w http.ResponseWriter, r *http.Request) (any, error
 		}
 	}
 	if p.Weight != nil {
-		if *p.Weight < 1 || *p.Weight > 1000 {
-			return nil, badRequest("weight must be 1..1000")
+		if *p.Weight < 0 || *p.Weight > 1000 {
+			return nil, badRequest("weight must be 0 (use the agent's weight) or 1..1000")
 		}
 		g.Weight = *p.Weight
 	}
@@ -1556,4 +1725,16 @@ func (s *Server) apiDeleteIPRule(w http.ResponseWriter, r *http.Request) (any, e
 	}
 	s.auditReq(r, "iprule.delete", "ip_rule", id, "")
 	return nil, s.Reload()
+}
+
+// publicHost is the name users reach this server by: gateway.public_host,
+// else the first public name.
+func (s *Server) publicHost() string {
+	if h := s.cfg.Gateway.PublicHost; h != "" {
+		return h
+	}
+	if len(s.cfg.PublicNames) > 0 {
+		return s.cfg.PublicNames[0]
+	}
+	return ""
 }

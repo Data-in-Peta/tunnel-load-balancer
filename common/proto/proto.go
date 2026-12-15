@@ -138,6 +138,10 @@ type RegisterItem struct {
 	// TokenRequired: the service waits only for the operator to enter its
 	// service token at the agent.
 	TokenRequired bool `json:"token_required,omitempty"`
+	// ServiceToken: the grant's service token, sent to the agent of an
+	// approved service that has none (or an old one) so nobody copies it by
+	// hand; the agent saves it and registers again.
+	ServiceToken string `json:"service_token,omitempty"`
 }
 
 // Heartbeat carries the sender's clock for RTT measurement.
@@ -190,22 +194,35 @@ type DataAttach struct {
 	Ticket    string `json:"ticket"`
 }
 
-// EnrollRequest is sent on an ALPNEnroll connection.
+// EnrollRequest is sent on an ALPNEnroll connection. With a Token the
+// server signs the CSR at once. Without one it is a join request: the server
+// records it for an administrator to approve and answers Pending; the agent
+// then asks again with RequestID until it gets its certificate.
 type EnrollRequest struct {
-	Token    string `json:"token"`
-	CSR      string `json:"csr_pem"`
-	Hostname string `json:"hostname"`
-	OS       string `json:"os"`
-	Arch     string `json:"arch"`
+	Token     string `json:"token,omitempty"`
+	RequestID string `json:"request_id,omitempty"`
+	CSR       string `json:"csr_pem"`
+	Hostname  string `json:"hostname"`
+	OS        string `json:"os"`
+	Arch      string `json:"arch"`
 }
 
 // EnrollResponse returns the signed identity.
+// JoinBusy starts the error a server returns when its queue of join
+// requests waiting for approval is full (overall or for the agent's source
+// address). The agent keeps the server and asks again later.
+const JoinBusy = "join queue full"
+
 type EnrollResponse struct {
 	ClientID   string `json:"client_id,omitempty"`
 	ClientName string `json:"client_name,omitempty"`
 	Cert       string `json:"cert_pem,omitempty"`
 	CA         string `json:"ca_pem,omitempty"`
 	Error      string `json:"error,omitempty"`
+	// Join requests: still waiting for an administrator.
+	Pending   bool   `json:"pending,omitempty"`
+	RequestID string `json:"request_id,omitempty"`
+	Code      string `json:"code,omitempty"` // pairing code to compare on both sides
 }
 
 // Stream kinds.

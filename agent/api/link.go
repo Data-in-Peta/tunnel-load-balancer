@@ -21,6 +21,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 
+	"github.com/Data-in-Peta/tunnel-load-balancer/common/cryptoinfo"
 	"github.com/Data-in-Peta/tunnel-load-balancer/common/pki"
 	"github.com/Data-in-Peta/tunnel-load-balancer/common/proto"
 	"github.com/Data-in-Peta/tunnel-load-balancer/common/transport"
@@ -45,6 +46,7 @@ type link struct {
 	curSend     func(string, any) error // control-stream sender of the live session
 	sessCancel  context.CancelFunc
 	paused      atomic.Bool
+	connectedAt atomic.Int64 // UnixNano of the last session that got as far as "connected"
 	plainActive atomic.Bool
 	plainWanted atomic.Bool
 	wake        chan struct{}
@@ -90,6 +92,37 @@ func (l *link) conf() (address, transport, dataMode string) {
 	return sv.Address, transport, l.a.cfg.DataMode
 }
 
+// security: the encryption profile of the tunnel to this server: the one
+// chosen for it, else from the agent's default data mode (none -> tunnel
+// only; encrypt or unset -> fast, as before).
+func (l *link) security() string {
+	l.a.cfgMu.RLock()
+	defer l.a.cfgMu.RUnlock()
+	sv, _ := l.a.cfg.ServerByName(l.name)
+	if p, err := cryptoinfo.NormProfile(sv.Security); err == nil && p != "" {
+		return p
+	}
+	if l.a.cfg.DataMode == proto.ModeNone {
+		return cryptoinfo.ProfileNone
+	}
+	return cryptoinfo.ProfileFast
+}
+
+// effMode: a service's data mode through this server. Its own setting
+// wins; otherwise the server's profile decides (none = tunnel only).
+func (l *link) effMode(s *ServiceConfig) string {
+	switch s.DataMode {
+	case proto.ModeNone:
+		return proto.ModeNone
+	case proto.ModeEncrypt, proto.ModeIntegrity:
+		return proto.ModeEncrypt
+	}
+	if l.security() == cryptoinfo.ProfileNone {
+		return proto.ModeNone
+	}
+	return proto.ModeEncrypt
+}
+
 // services published through this server (enabled ones only).
 func (l *link) services() []ServiceConfig {
 	var out []ServiceConfig
@@ -112,12 +145,11 @@ func (l *link) service(name string) *ServiceConfig {
 
 func (l *link) wantPlain() bool {
 	for _, s := range l.services() {
-		if l.a.effMode(&s) == proto.ModeNone {
+		if l.effMode(&s) == proto.ModeNone {
 			return true
 		}
 	}
-	_, _, dm := l.conf()
-	return dm == proto.ModeNone
+	return l.security() == cryptoinfo.ProfileNone
 }
 
 func (l *link) tlsConfig() (*tls.Config, *x509.Certificate, error) {
@@ -130,11 +162,12 @@ func (l *link) tlsConfig() (*tls.Config, *x509.Certificate, error) {
 	addr, _, _ := l.conf()
 	host, _, _ := net.SplitHostPort(addr)
 	return &tls.Config{
-		MinVersion:   tls.VersionTLS13,
-		Certificates: []tls.Certificate{cert},
-		RootCAs:      pool,
-		ServerName:   host,
-		NextProtos:   []string{proto.ALPNTunnel},
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: cryptoinfo.CurvesFor(l.security()),
+		Certificates:     []tls.Certificate{cert},
+		RootCAs:          pool,
+		ServerName:       host,
+		NextProtos:       []string{proto.ALPNTunnel},
 	}, leaf, nil
 }
 
@@ -153,12 +186,60 @@ func (l *link) run(ctx context.Context) {
 			}
 			continue
 		}
+		_, noCert := os.Stat(l.a.cfg.certPath(l.name))
+		_, noJoin := os.Stat(l.a.cfg.joinPath(l.name))
+		if noCert != nil && noJoin != nil {
+			// No identity with this server yet: ask to join (no token); its
+			// administrator approves this machine under Requests.
+			l.a.cfgMu.RLock()
+			cfg := *l.a.cfg
+			l.a.cfgMu.RUnlock()
+			rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			resp, err := RequestJoin(rctx, &cfg, l.name)
+			cancel()
+			if err == nil {
+				l.log.Info("asked the server to let this machine join", "code", resp.Code)
+				noJoin = nil
+			} else {
+				l.setStatus(func(s *ServerStatus) {
+					s.State, s.LastError = "backoff", "not enrolled; asking the server to let this machine join failed: "+err.Error()
+				})
+				select {
+				case <-ctx.Done():
+					l.setStatus(func(s *ServerStatus) { s.State = "stopped" })
+					return
+				case <-l.wake:
+				case <-time.After(backoff):
+				}
+				if backoff < time.Minute {
+					backoff *= 2
+				}
+				continue
+			}
+		}
+		if noJoin == nil {
+			if !l.awaitJoin(ctx) {
+				l.setStatus(func(s *ServerStatus) { s.State = "stopped" })
+				return
+			}
+			backoff = time.Second
+			continue
+		}
 		start := time.Now()
 		sctx, cancel := context.WithCancel(ctx)
 		l.ctlMu.Lock()
 		l.sessCancel = cancel
 		l.ctlMu.Unlock()
 		err := l.session(sctx)
+		if err != nil && strings.Contains(err.Error(), "certificate signed by unknown authority") {
+			err = fatalError{"this address answers with another server's certificate authority: it is a different TunnelLB server " +
+				"than the one this machine enrolled with; use Re-enroll to ask it to let this machine join"}
+		} else if err != nil && certRefused(err) {
+			// The server checks its client list during the TLS handshake and
+			// can only answer "bad certificate": say what that means.
+			err = fatalError{"the server no longer accepts this machine's certificate (its client was deleted, revoked " +
+				"or re-enrolled elsewhere on that server): use Re-enroll to ask to join again"}
+		}
 		requested := ctx.Err() == nil && sctx.Err() != nil
 		cancel()
 		if requested {
@@ -170,17 +251,22 @@ func (l *link) run(ctx context.Context) {
 			return
 		}
 		var fatal fatalError
-		if errors.As(err, &fatal) {
+		switch {
+		case errors.As(err, &fatal):
 			l.log.Error("server refused the agent", "err", err)
 			backoff = 5 * time.Minute
-		}
-		if time.Since(start) > time.Minute {
+		case l.connectedAt.Load() >= start.UnixNano() || time.Since(start) > time.Minute:
+			// This session worked: start again from the shortest wait. A
+			// long wait left over from earlier failures (e.g. 5 minutes
+			// after a refused certificate, then a re-enroll) must not delay
+			// the reconnect after a server restart.
 			backoff = time.Second
 		}
 		wait := backoff/2 + time.Duration(rand.Int64N(int64(backoff/2)+1))
 		l.log.Warn("tunnel down, reconnecting", "err", err, "in", wait.Round(time.Millisecond))
 		l.setStatus(func(s *ServerStatus) {
 			s.State, s.LastError, s.Transport, s.ActiveStreams = "backoff", fmt.Sprint(err), "", 0
+			s.Cipher, s.Offload, s.KeyExchange = "", "", ""
 		})
 		select {
 		case <-ctx.Done():
@@ -193,6 +279,13 @@ func (l *link) run(ctx context.Context) {
 			backoff *= 2
 		}
 	}
+}
+
+// certRefused: the server rejected our client certificate in the handshake.
+func certRefused(err error) bool {
+	m := err.Error()
+	return strings.Contains(m, "tls: bad certificate") || strings.Contains(m, "tls: certificate revoked") ||
+		strings.Contains(m, "tls: unknown certificate")
 }
 
 type fatalError struct{ msg string }
@@ -264,9 +357,11 @@ func (l *link) session(ctx context.Context) error {
 		return err
 	}
 	hostname, _ := os.Hostname()
-	addr, _, mode := l.conf()
-	if mode == "" {
-		mode = proto.ModeEncrypt
+	addr, _, _ := l.conf()
+	// session data mode: the server's profile (none = tunnel only)
+	mode := proto.ModeEncrypt
+	if l.security() == cryptoinfo.ProfileNone {
+		mode = proto.ModeNone
 	}
 	wantPlain := l.wantPlain()
 	if err := proto.WriteMsg(ctrl, proto.TypeHello, proto.Hello{Version: proto.Version, AgentVersion: Version,
@@ -283,6 +378,9 @@ func (l *link) session(ctx context.Context) error {
 		var em proto.ErrorMsg
 		env.Decode(&em)
 		if em.Fatal {
+			if em.Code == "identity" {
+				return fatalError{em.Message}
+			}
 			return fatalError{em.Code + ": " + em.Message}
 		}
 		return errors.New(em.Message)
@@ -304,13 +402,22 @@ func (l *link) session(ctx context.Context) error {
 	var plain transport.Session
 	var plainDone <-chan struct{}
 	plainNote := ""
+	retryPlain := false
+	defer func() {
+		if plain != nil {
+			plain.Close()
+		}
+	}()
 	if ok.DataTicket != "" {
 		plain, err = l.attachPlain(ctx, ok)
 		if err != nil {
-			return fmt.Errorf("plain data connection: %w", err)
+			// Keep the encrypted services up; only the mode-none ones wait.
+			plainNote = fmt.Sprintf("plain data connection failed (%v): services in mode none are unavailable until it works; retrying", err)
+			l.log.Warn("plain data connection failed; encrypted services stay up", "err", err)
+			plain, retryPlain = nil, true
+		} else {
+			plainDone = plain.Done()
 		}
-		defer plain.Close()
-		plainDone = plain.Done()
 	} else if wantPlain {
 		plainNote = "the server does not allow unencrypted services for this client; they stay unavailable"
 		l.log.Warn(plainNote)
@@ -328,10 +435,17 @@ func (l *link) session(ctx context.Context) error {
 		return proto.WriteMsg(ctrl, typ, body)
 	}
 
+	l.connectedAt.Store(time.Now().UnixNano())
 	l.log.Info("tunnel connected", "server", addr, "transport", ts.Kind(), "mode", ok.DataMode, "plain", plain != nil,
 		"session", ok.SessionID, "client", ok.ClientName)
+	cipher, kex := "", ""
+	if t, ok := ts.(interface{ TLS() tls.ConnectionState }); ok {
+		cipher, kex = cryptoinfo.TLSCipher(t.TLS()), cryptoinfo.KeyExchange(t.TLS())
+	}
 	l.setStatus(func(s *ServerStatus) {
 		s.State, s.Transport, s.DataMode, s.SessionID = "connected", ts.Kind(), ok.DataMode, ok.SessionID
+		s.Cipher, s.Offload, s.KeyExchange = cipher, cryptoinfo.TunnelOffload(cipher), kex
+		s.Security = l.security()
 		s.ClientName, s.ClientID, s.ConnectedAt, s.LastError = ok.ClientName, ok.ClientID, time.Now().Unix(), plainNote
 		s.PlainData = plain != nil
 	})
@@ -370,6 +484,22 @@ func (l *link) session(ctx context.Context) error {
 			msgs <- env
 		}
 	}()
+	plainCh := make(chan transport.Session, 1)
+	if retryPlain {
+		go func() {
+			for {
+				select {
+				case <-sctx.Done():
+					return
+				case <-time.After(20 * time.Second):
+				}
+				if p, err := l.attachPlain(sctx, ok); err == nil {
+					plainCh <- p
+					return
+				}
+			}
+		}()
+	}
 	tick := time.NewTicker(hb)
 	defer tick.Stop()
 	for {
@@ -380,6 +510,12 @@ func (l *link) session(ctx context.Context) error {
 			return errors.New("tunnel closed")
 		case <-plainDone:
 			return errors.New("plain data connection closed")
+		case p := <-plainCh:
+			plain, plainDone = p, p.Done()
+			l.plainActive.Store(true)
+			go l.acceptStreams(sctx, p, &streams, proto.ModeNone)
+			l.log.Info("plain data connection attached")
+			l.setStatus(func(s *ServerStatus) { s.PlainData, s.LastError = true, "" })
 		case err := <-errc:
 			return err
 		case <-tick.C:
@@ -418,8 +554,16 @@ func (l *link) handle(env proto.Envelope, send func(string, any) error) error {
 			l.mu.Unlock()
 			sess, client := l.ids()
 			ts := map[string]string{}
+			got := map[string]string{} // service tokens the server sent
 			for i := range rr.Results {
 				it := &rr.Results[i]
+				if it.ServiceToken != "" {
+					if svcName, _, err := proto.ParseServiceToken(it.ServiceToken); err == nil && svcName == it.Service {
+						if svc := l.service(it.Service); svc != nil && svc.Tokens[l.name] != it.ServiceToken {
+							got[it.Service] = it.ServiceToken
+						}
+					}
+				}
 				haveTok := false
 				if svc := l.service(it.Service); svc != nil {
 					haveTok = svc.Tokens[l.name] != ""
@@ -482,6 +626,9 @@ func (l *link) handle(env proto.Envelope, send func(string, any) error) error {
 				}
 			}
 			l.setStatus(func(s *ServerStatus) { s.Services, s.TokenStates = m, ts })
+			if len(got) > 0 {
+				go l.saveServiceTokens(got)
+			}
 		}
 	case proto.TypeConfigUpdate:
 		var cu proto.ConfigUpdate
@@ -552,6 +699,35 @@ func (l *link) heartbeats(ctx context.Context, send func(string, any) error, iv 
 	}
 }
 
+// saveServiceTokens stores the service tokens this server sent for its
+// approved services and registers again with them.
+func (l *link) saveServiceTokens(got map[string]string) {
+	err := l.a.updateConfig(func(c *Config) {
+		for i := range c.Services {
+			tok, ok := got[c.Services[i].Name]
+			if !ok {
+				continue
+			}
+			m := make(map[string]string, len(c.Services[i].Tokens)+1)
+			for k, v := range c.Services[i].Tokens {
+				m[k] = v
+			}
+			m[l.name] = tok
+			c.Services[i].Tokens = m
+		}
+	})
+	if err != nil {
+		l.log.Error("saving service tokens from the server", "err", err)
+		return
+	}
+	for name := range got {
+		l.log.Info("service token received from the server", "service", name)
+	}
+	if err := l.servicesChanged(); err != nil {
+		l.log.Warn("re-register after receiving service tokens", "err", err)
+	}
+}
+
 // register sends this server's service set on the control stream.
 func (l *link) register(send func(string, any) error) error {
 	regs := []proto.ServiceRegistration{}
@@ -564,7 +740,7 @@ func (l *link) register(send func(string, any) error) error {
 			}
 		}
 		regs = append(regs, proto.ServiceRegistration{Service: s.Name, Target: s.Target, Protocol: "tcp",
-			Weight: s.Weight, Labels: s.Labels, DataMode: l.a.effMode(&s), Endpoints: s.Endpoints,
+			Weight: s.Weight, Labels: s.Labels, DataMode: l.effMode(&s), Endpoints: s.Endpoints,
 			SSHUser: s.SSHUser, SSHPassHash: s.SSHPasswordHash, Proof: proof})
 	}
 	return send(proto.TypeRegister, proto.Register{Services: regs})
@@ -651,7 +827,7 @@ func (l *link) handleStream(ctx context.Context, st transport.Stream, n *atomic.
 		st.Close()
 		return
 	}
-	if channel == proto.ModeNone && l.a.effMode(svc) != proto.ModeNone {
+	if channel == proto.ModeNone && l.effMode(svc) != proto.ModeNone {
 		l.log.Warn("refused a stream for an encrypted service on the plain connection", "service", svc.Name)
 		reply(proto.StreamReply{Error: "service requires the encrypted channel"})
 		st.Close()

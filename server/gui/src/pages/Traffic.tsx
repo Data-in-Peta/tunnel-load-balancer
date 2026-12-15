@@ -4,7 +4,7 @@
 import { useState } from 'react'
 import { bytes, rate, type Point, type Service, type Tunnel } from '../api'
 import { LineChart } from '../components/LineChart'
-import { Empty, PageHead, RangeSelect, usePoll } from '../components/ui'
+import { Empty, PageHead, RangeSelect, TopOf, usePoll } from '../components/ui'
 import { rates } from './rates'
 
 const perSec = (v: number) => `${v === 0 ? '0' : v < 1 ? v.toFixed(2) : v < 10 ? v.toFixed(1) : v.toFixed(0)}/s`
@@ -34,14 +34,14 @@ export default function Traffic() {
         format={rate}
       />
       <div className="grid cols-2">
-        <LineChart title="New connections / requests per second" times={r.times} series={[{ name: 'Connections', color: 'var(--series-1)', values: r.conns }]} format={perSec} height={170} />
-        <LineChart title="Active connections" times={r.times} series={[{ name: 'Active', color: 'var(--series-1)', values: pts.map((p) => p.active_connections) }]} format={count} height={170} integer />
-        <LineChart title="Stream open latency (average)" times={r.times} series={[{ name: 'Latency', color: 'var(--series-1)', values: pts.map((p) => p.stream_open_avg_ms) }]} format={ms} height={170} />
-        <LineChart title="Failed opens and no-backend rejections per second" times={r.times} series={[{ name: 'Errors', color: 'var(--series-1)', values: r.fails }]} format={perSec} height={170} />
+        <LineChart title="New Connections / Requests Per Second" times={r.times} series={[{ name: 'Connections', color: 'var(--series-1)', values: r.conns }]} format={perSec} height={170} />
+        <LineChart title="Active Connections" times={r.times} series={[{ name: 'Active', color: 'var(--series-1)', values: pts.map((p) => p.active_connections) }]} format={count} height={170} integer />
+        <LineChart title="Stream Open Latency (Average)" times={r.times} series={[{ name: 'Latency', color: 'var(--series-1)', values: pts.map((p) => p.stream_open_avg_ms) }]} format={ms} height={170} />
+        <LineChart title="Failed Opens And No-Backend Rejections Per Second" times={r.times} series={[{ name: 'Errors', color: 'var(--series-1)', values: r.fails }]} format={perSec} height={170} />
       </div>
       <div className="grid cols-2">
         <div className="panel table-wrap">
-          <h2>Per service</h2>
+          <h2>Busiest Services</h2>
           <table>
             <thead>
               <tr>
@@ -54,7 +54,7 @@ export default function Traffic() {
               </tr>
             </thead>
             <tbody>
-              {services.map((s) => (
+              {topBy(services, (s) => s.instances.reduce((n, i) => n + i.bytes_in + i.bytes_out, 0) || s.total_connections).map((s) => (
                 <tr key={s.id}>
                   <td>{s.name}</td>
                   <td className="num">{s.active_connections}</td>
@@ -66,10 +66,10 @@ export default function Traffic() {
               ))}
             </tbody>
           </table>
-          {services.length === 0 && <Empty>No services.</Empty>}
+          {services.length === 0 ? <Empty>No services.</Empty> : <TopOf shown={Math.min(TOP, services.length)} total={services.length} to="/services" label="All services" />}
         </div>
         <div className="panel table-wrap">
-          <h2>Per tunnel</h2>
+          <h2>Busiest Tunnels</h2>
           <table>
             <thead>
               <tr>
@@ -81,7 +81,7 @@ export default function Traffic() {
               </tr>
             </thead>
             <tbody>
-              {tunnels.map((t) => (
+              {topBy(tunnels, (t) => t.bytes_in + t.bytes_out || t.streams).map((t) => (
                 <tr key={t.session_id}>
                   <td>{t.client_name}</td>
                   <td className="num">{t.rtt_ms.toFixed(1)} ms</td>
@@ -92,9 +92,15 @@ export default function Traffic() {
               ))}
             </tbody>
           </table>
-          {tunnels.length === 0 && <Empty>No tunnels.</Empty>}
+          {tunnels.length === 0 ? <Empty>No tunnels.</Empty> : <TopOf shown={Math.min(TOP, tunnels.length)} total={tunnels.length} to="/clients" label="All clients" />}
         </div>
       </div>
     </div>
   )
+}
+
+const TOP = 10
+/** topBy: the TOP rows with the largest value (dashboard lists show only these). */
+function topBy<T>(rows: T[], value: (r: T) => number): T[] {
+  return [...rows].sort((a, b) => value(b) - value(a)).slice(0, TOP)
 }

@@ -61,6 +61,11 @@ status.json
 .vite/
 agent/gui/.vite/
 server/gui/.vite/
+server/dataplane/plugin/*/build/
+
+# Offline build cache (build/offline_build.sh fetch)
+build/offline-cache/
+build/fastpath-cache/
 
 # Deployment-specific reviews and notes stay local (never published)
 docs/private/

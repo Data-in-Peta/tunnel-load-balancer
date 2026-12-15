@@ -3,8 +3,13 @@
 
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import Login, { AuthLayout, type SessionInfo } from './Login'
-import { Modal } from './Dialog'
-import { del, get, post, put, setCSRF, setUnauthorizedHandler, type Check, type Protocol, type Service, type ServerStatus, type ServerView, type Settings, type Status } from './api'
+import { useIdleSignOut, IDLE_MINUTES } from './idle'
+import { DialogHost, Modal, confirmDialog, copyText, errorDialog, infoDialog } from './Dialog'
+import { EncryptionPanel, FastPathPanel, type CryptoInfo } from './FastPath'
+import { ApiError, SECURITY, del, get, post, put, securityLabel, setCSRF, setUnauthorizedHandler, type Check, type Protocol, type Service, type ServerStatus, type ServerView, type Settings, type Status } from './api'
+import PageSearch from './components/pageSearch/PageSearch'
+import { info, type SearchItem } from './components/pageSearch/pageSearchEngine'
+import './components/pageSearch/PageSearch.css'
 
 // ---- shared bits ----
 
@@ -55,7 +60,7 @@ export default function App() {
       <AuthLayout>
         <div className="auth-form">
           <div>
-            <h1>Set your password</h1>
+            <h1>Set Your Password</h1>
             <p className="auth-sub">One more step before the agent console opens</p>
           </div>
           <p className="notice">You signed in with the default password. Choose your own before continuing.</p>
@@ -63,7 +68,7 @@ export default function App() {
         </div>
       </AuthLayout>
     )
-  return <Main onOut={() => setState('out')} />
+  return <Main onOut={(why?: string) => (setError(why ?? ''), setState('out'))} />
 }
 
 function strongEnough(pw: string) {
@@ -136,9 +141,9 @@ const ICONS: Record<string, string> = {
 }
 
 /** IconBtn is a small square icon button for table rows (view, edit). */
-function IconBtn({ icon, label, onClick }: { icon: 'view' | 'edit' | 'trash'; label: string; onClick: () => void }) {
+function IconBtn({ icon, label, onClick, on }: { icon: string; label: string; onClick: () => void; on?: boolean }) {
   return (
-    <button className={'icon-btn' + (icon === 'trash' ? ' danger' : '')} title={label} aria-label={label} onClick={onClick}>
+    <button type="button" className={'icon-btn' + (icon === 'trash' ? ' danger' : '') + (on ? ' on' : '')} title={label} aria-label={label} onClick={onClick}>
       <Icon name={icon} />
     </button>
   )
@@ -162,6 +167,16 @@ const PAGES = [
 ] as const
 type PageId = (typeof PAGES)[number]['id']
 
+/** Header page search: what each page is for. */
+const PAGE_INFO: Record<PageId, ReturnType<typeof info>> = {
+  overview: info('Connection state, tunnels to each server and traffic', 'overview, dashboard, home, status, tunnel, connection'),
+  servers: info('TunnelLB servers this agent connects to; enrol and tokens', 'server, enrol, join, token, connect, multi server'),
+  services: info('Local services published through the tunnels', 'service, publish, backend, port, share'),
+  settings: info('Agent name, password and options', 'settings, configuration, name, password, options'),
+  logs: info('Agent log lines', 'logs, log, history, events, debug'),
+  diagnostics: info('Connectivity checks and fast-path details', 'diagnostics, test, ping, troubleshoot, fast path')
+}
+
 const pageFromHash = (): PageId => {
   const h = location.hash.replace(/^#\/?/, '').replace(/^enrollment$/, 'servers')
   return (PAGES.find((p) => p.id === h)?.id ?? 'overview') as PageId
@@ -169,10 +184,10 @@ const pageFromHash = (): PageId => {
 
 type Tone = 'good' | 'warn' | 'bad' | 'neutral'
 const stateTone = (s?: string): Tone =>
-  s === 'connected' ? 'good' : s === 'degraded' ? 'warn' : s === 'paused' || s === 'unconfigured' || s === 'starting' ? 'neutral' : s ? 'bad' : 'neutral'
+  s === 'connected' ? 'good' : s === 'degraded' || s === 'awaiting_approval' ? 'warn' : s === 'paused' || s === 'unconfigured' || s === 'starting' ? 'neutral' : s ? 'bad' : 'neutral'
 const STATE_TEXT: Record<string, string> = {
   connected: 'Connected', degraded: 'Degraded', paused: 'Paused', connecting: 'Connecting', starting: 'Starting',
-  backoff: 'Reconnecting', stopped: 'Stopped', unconfigured: 'No server'
+  backoff: 'Reconnecting', stopped: 'Stopped', unconfigured: 'No server', awaiting_approval: 'Waiting for approval', rejected: 'Rejected'
 }
 const stateText = (s?: string) => (s ? STATE_TEXT[s] ?? s[0].toUpperCase() + s.slice(1) : 'Checking')
 const upCount = (st: Status | null) => (st?.servers ?? []).filter((s) => s.state === 'connected').length
@@ -191,33 +206,46 @@ function dur(sec: number) {
 }
 
 function ThemeToggle() {
+  // One click always flips what is on screen (light <-> dark). Choosing the
+  // same as the system setting goes back to "auto" (follow the system).
+  const media = window.matchMedia('(prefers-color-scheme: dark)')
   const [theme, setTheme] = useState(document.documentElement.dataset.theme ?? '')
-  const next = theme === 'dark' ? 'light' : theme === 'light' ? '' : 'dark'
-  const label = theme === 'dark' ? 'Dark' : theme === 'light' ? 'Light' : 'Auto'
+  const [sysDark, setSysDark] = useState(media.matches)
+  useEffect(() => {
+    const f = () => setSysDark(media.matches)
+    media.addEventListener('change', f)
+    return () => media.removeEventListener('change', f)
+  }, [media])
+  const shown = theme || (sysDark ? 'dark' : 'light')
+  const next = shown === 'dark' ? 'light' : 'dark'
   return (
     <button
+      type="button"
       className="icon-only"
-      title={`Theme: ${label} (click for ${next || 'auto'})`}
-      aria-label={`Theme: ${label}`}
+      style={{ position: 'relative' }}
+      title={`Switch to ${next} mode${theme ? '' : ' (now following the system)'}`}
+      aria-label={`Switch to ${next} mode`}
       onClick={() => {
-        if (next) document.documentElement.dataset.theme = next
-        else delete document.documentElement.dataset.theme
+        const auto = next === (sysDark ? 'dark' : 'light')
+        if (auto) delete document.documentElement.dataset.theme
+        else document.documentElement.dataset.theme = next
         try {
-          if (next) localStorage.setItem('tlb-agent-theme', next)
-          else localStorage.removeItem('tlb-agent-theme')
+          if (auto) localStorage.removeItem('tlb-agent-theme')
+          else localStorage.setItem('tlb-agent-theme', next)
         } catch {
           /* storage unavailable */
         }
-        setTheme(next)
+        setTheme(auto ? '' : next)
       }}
     >
-      <Icon name={theme === 'light' ? 'sun' : 'theme'} />
+      <Icon name={shown === 'dark' ? 'sun' : 'theme'} />
       {theme === '' && <span className="auto-badge">A</span>}
     </button>
   )
 }
 
-function Main({ onOut }: { onOut: () => void }) {
+function Main({ onOut }: { onOut: (why?: string) => void }) {
+  useIdleSignOut(() => post('/gui/logout').finally(() => onOut(`Signed out after ${IDLE_MINUTES} minutes without activity.`)))
   const [page, setPage] = useState<PageId>(pageFromHash)
   useEffect(() => {
     const h = () => setPage(pageFromHash())
@@ -230,6 +258,10 @@ function Main({ onOut }: { onOut: () => void }) {
   }
   const [toasts, setToasts] = useState<{ id: number; msg: string; err?: boolean }[]>([])
   const toast: Toast = useCallback((msg, err) => {
+    if (err) {
+      errorDialog(msg)
+      return
+    }
     const id = Date.now() + Math.random()
     setToasts((t) => [...t, { id, msg, err }])
     setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), err ? 7000 : 3500)
@@ -271,44 +303,60 @@ function Main({ onOut }: { onOut: () => void }) {
             </a>
           ))}
         </nav>
+        <div className="spacer" />
+        <ClientChip servers={st?.servers ?? []} />
       </aside>
 
       <main className="main">
         <header className="topbar">
-          <div>
-            <h1>{meta.label}</h1>
+          <div className="topbar-lead">
+            <PageSearch
+              items={PAGES.map(
+                (p): SearchItem => ({
+                  id: p.id,
+                  title: p.label,
+                  trail: [],
+                  ...PAGE_INFO[p.id],
+                  group: 'Pages',
+                  icon: <Icon name={p.id} />,
+                  run: () => go(p.id)
+                })
+              )}
+            />
+            <div>
+              <h1>{meta.label}</h1>
+            </div>
           </div>
           <div className="top-actions">
-            <ClientChip servers={st?.servers ?? []} />
-            <span className={'conn-pill ' + tone} title={st?.last_error || undefined}>
-              <span className="dot" />
+            <span
+              className={'conn-pill ' + tone}
+              title={[
+                st?.servers?.length ? (st.servers.length === 1 ? st.servers[0].server : `${upCount(st)} of ${st.servers.length} servers up`) : 'no server',
+                st?.version ? `agent v${st.version}` : '',
+                st?.last_error ?? ''
+              ]
+                .filter(Boolean)
+                .join('\n')}
+            >
+              <span className={'dot ' + tone} />
               {stateText(st?.state)}
-              {!!st?.servers?.length && (
-                <span className="mono">
-                  {st.servers.length === 1 ? st.servers[0].server : `${upCount(st)} / ${st.servers.length} servers`}
-                </span>
-              )}
-              {st?.version && (
-                <span className="mono ver" title="Agent version">
-                  v{st.version}
-                </span>
-              )}
+              {(st?.servers?.length ?? 0) > 1 && <span className="conn-count">{`${upCount(st!)}/${st!.servers.length}`}</span>}
             </span>
             {st?.state === 'paused' ? (
               <button className="primary" disabled={busy} title="Connect to every server" onClick={() => run(() => post('/tlb_api/v1/connect'), 'Connecting')}>
-                <Icon name="power" /> <span className="lbl">Connect</span>
+                <Icon name="power" /> Connect
               </button>
             ) : (
-              <button disabled={busy || !st?.servers?.length} title="Pause the tunnels to every server" onClick={() => run(() => post('/tlb_api/v1/disconnect'), 'Tunnels paused')}>
-                <Icon name="power" /> <span className="lbl">Disconnect</span>
+              <button className="icon-btn" disabled={busy || !st?.servers?.length} title="Disconnect: pause the tunnels to every server" aria-label="Disconnect" onClick={() => run(() => post('/tlb_api/v1/disconnect'), 'Tunnels paused')}>
+                <Icon name="power" />
               </button>
             )}
-            <button disabled={busy || !st?.servers?.length} title="Re-establish every tunnel now" onClick={() => run(() => post('/tlb_api/v1/reconnect'), 'Reconnecting')}>
-              <Icon name="refresh" /> <span className="lbl">Reconnect</span>
+            <button className="icon-btn" disabled={busy || !st?.servers?.length} title="Reconnect: re-establish every tunnel now" aria-label="Reconnect" onClick={() => run(() => post('/tlb_api/v1/reconnect'), 'Reconnecting')}>
+              <Icon name="refresh" />
             </button>
             <span className="top-sep" aria-hidden="true" />
             <ThemeToggle />
-            <button className="icon-only" title="Sign out" aria-label="Sign out" onClick={() => post('/gui/logout').finally(onOut)}>
+            <button className="icon-only" title="Sign out" aria-label="Sign out" onClick={() => post('/gui/logout').finally(() => onOut())}>
               <Icon name="logout" />
             </button>
           </div>
@@ -322,6 +370,7 @@ function Main({ onOut }: { onOut: () => void }) {
         {page === 'diagnostics' && <DiagTab />}
       </main>
 
+      <DialogHost />
       <div className="toasts" role="status" aria-live="polite">
         {toasts.map((t) => (
           <div key={t.id} className={'toast' + (t.err ? ' err' : '')}>
@@ -449,7 +498,7 @@ function Overview({ st, go }: { st: Status | null; go: (p: PageId) => void }) {
   const certDays = soonest?.cert_not_after ? Math.floor((soonest.cert_not_after - now) / 86400) : null
   const line =
     servers.length === 0
-      ? 'No TLB server yet. Add one with the enrollment token its administrator created for this machine.'
+      ? 'No TLB server yet. Add one with its address; its administrator approves this machine.'
       : st.state === 'connected'
         ? `Tunnels up to all ${servers.length === 1 ? '' : servers.length + ' '}server${servers.length === 1 ? '' : 's'}.`
         : st.state === 'degraded'
@@ -494,13 +543,13 @@ function Overview({ st, go }: { st: Status | null; go: (p: PageId) => void }) {
 
       <div className="grid cols-4">
         <Stat
-          label="Servers up"
+          label="Servers Up"
           value={`${up.length} / ${servers.length}`}
           hint={servers.length > 1 ? 'one tunnel per server' : servers.length ? servers[0].server : 'none configured'}
           tone={servers.length && up.length < servers.length ? 'warn' : undefined}
         />
-        <Stat label="Active streams" value={st.active_streams} hint="connections being relayed now" />
-        <Stat label="Round trip" value={best !== null ? `${best.toFixed(1)} ms` : '—'} hint={up.length > 1 ? 'fastest server' : 'to the server'} />
+        <Stat label="Active Streams" value={st.active_streams} hint="connections being relayed now" />
+        <Stat label="Round Trip" value={best !== null ? `${best.toFixed(1)} ms` : '—'} hint={up.length > 1 ? 'fastest server' : 'to the server'} />
         <Stat
           label="Certificate"
           value={certDays === null ? '—' : certDays < 0 ? 'Expired' : `${certDays} days`}
@@ -512,7 +561,7 @@ function Overview({ st, go }: { st: Status | null; go: (p: PageId) => void }) {
       <div className="grid cols-2">
         <div className="panel">
           <div className="between card-head">
-            <h2>Published services</h2>
+            <h2>Published Services</h2>
             <button className="small" onClick={() => go('services')}>
               Manage <Icon name="arrow" />
             </button>
@@ -596,27 +645,53 @@ function ServersPage({ st, toast, reload }: { st: Status | null; toast: Toast; r
     post(`/tlb_api/v1/servers/${encodeURIComponent(name)}/${action}`)
       .then(() => (toast(msg), reload()))
       .catch((e) => toast(e.message, true))
-  const remove = (v: ServerView) =>
-    confirm(`Remove server ${v.name} (${v.address})? The tunnel closes and this machine's identity with that server is deleted.`) &&
-    del(`/tlb_api/v1/servers/${encodeURIComponent(v.name)}`)
-      .then(() => (toast(`${v.name} removed`), views.reload(), reload()))
-      .catch((e) => toast(e.message, true))
+  const remove = async (v: ServerView) => {
+    const path = `/tlb_api/v1/servers/${encodeURIComponent(v.name)}`
+    const gone = () => (toast(`${v.name} removed`), views.reload(), reload())
+    if (!(await confirmDialog(`Remove ${v.name}?`, `Remove server ${v.name} (${v.address})? Its tunnel closes and this machine's identity with that server is deleted.`, { ok: 'Remove', danger: true })))
+      return
+    try {
+      await del(path)
+      gone()
+    } catch (e) {
+      const orphans = e instanceof ApiError && e.status === 409 ? ((e.data?.orphans as string[]) ?? []) : []
+      if (!orphans.length) return errorDialog((e as Error).message, `Could not remove ${v.name}`)
+      const yes = await confirmDialog(
+        `Services only on ${v.name}`,
+        <>
+          These services are published only through {v.name}:
+          <ul>
+            {orphans.map((n) => (
+              <li key={n}>
+                <b>{n}</b>
+              </li>
+            ))}
+          </ul>
+          Remove the server anyway and <b>disable</b> them? They keep their settings; choose servers for them and enable them again later.
+        </>,
+        { ok: 'Remove and disable', danger: true }
+      )
+      if (!yes) return
+      try {
+        await del(path + '?disable_services=1')
+        gone()
+      } catch (e2) {
+        errorDialog((e2 as Error).message, `Could not remove ${v.name}`)
+      }
+    }
+  }
   const done = () => (views.reload(), reload())
 
   return (
     <div className="stack">
-      <div className="panel callout">
-        <div>
-          <b>One agent, several servers.</b> Publish a service through two or more servers for high availability (each server is its own public
-          entry point), or through one server each to give services separate public IPs. Every server needs its own enrollment token.
-        </div>
+      <div className="row end">
         <button className="primary" onClick={() => setModal({ kind: 'add' })}>
           <Icon name="plus" /> Add server
         </button>
       </div>
 
       {views.data && views.data.length === 0 && (
-        <div className="panel empty">No server yet. Add one with the enrollment token from its administrator (Clients → Enroll on that server).</div>
+        <div className="panel empty">No server yet. Add one with its address; its administrator then approves this machine under Requests.</div>
       )}
 
       <div className="grid cols-2">
@@ -639,11 +714,22 @@ function ServersPage({ st, toast, reload }: { st: Status | null; toast: Toast; r
                   {stateText(s?.state)}
                 </span>
               </header>
+              {s?.join === 'waiting' && s.pair_code && (
+                <p className="notice" style={{ margin: 0 }}>
+                  Waiting for the server administrator to approve this machine (Requests on that server). Pairing code{' '}
+                  <b className="mono" style={{ fontSize: '1.15em', letterSpacing: '.08em' }}>{s.pair_code}</b>: it must match the code they see.
+                </p>
+              )}
               {s?.last_error && s.state !== 'connected' && <p className="srv-err">{s.last_error}</p>}
               <dl className="kv">
                 <dt>Transport</dt>
                 <dd>
                   {s?.transport ? s.transport.toUpperCase() : '—'} <span className="help">({v.transport || 'agent default'})</span>
+                </dd>
+                <dt>Data encryption</dt>
+                <dd title={s?.cipher ? `Key exchange ${s.key_exchange} · cipher ${s.cipher} · ${s.offload}` : undefined}>
+                  {securityLabel(s?.security || v.security)}
+                  {s?.key_exchange && <span className="help"> · {s.key_exchange}</span>}
                 </dd>
                 <dt>Connected</dt>
                 <dd>{s?.state === 'connected' && s.connected_at ? `${dur(now - s.connected_at)} · ${s.rtt_ms ? s.rtt_ms.toFixed(1) + ' ms' : ''}` : '—'}</dd>
@@ -684,7 +770,7 @@ function ServersPage({ st, toast, reload }: { st: Status | null; toast: Toast; r
                   <Icon name="edit" /> Edit
                 </button>
                 <button className="small" onClick={() => setModal({ kind: 'token', v })}>
-                  <Icon name="key" /> New token
+                  <Icon name="key" /> Re-enroll
                 </button>
                 <button className="small danger" onClick={() => remove(v)}>
                   <Icon name="trash" /> Remove
@@ -707,18 +793,28 @@ function ServerForm({ v, toast, onClose, onSaved }: { v?: ServerView; toast: Toa
   const [name, setName] = useState(v?.name ?? '')
   const [address, setAddress] = useState(v?.address ?? '')
   const [transport, setTransport] = useState(v?.transport ?? '')
+  const [security, setSecurity] = useState(v?.security ?? 'none')
   const [token, setToken] = useState('')
+  const [useToken, setUseToken] = useState(false)
   const [busy, setBusy] = useState(false)
   const nameOK = v ? /^[a-z0-9][a-z0-9-]{0,31}$/.test(name) : name === '' || /^[a-z0-9][a-z0-9-]{0,31}$/.test(name)
   const addrOK = /^[^\s:]+:\d{1,5}$|^\[[0-9a-fA-F:]+\]:\d{1,5}$/.test(address.trim())
-  const valid = nameOK && addrOK && (!!v || TOKEN_RE.test(token.trim()))
+  const valid = nameOK && addrOK && (!!v || !useToken || TOKEN_RE.test(token.trim()))
   const save = () => {
     setBusy(true)
     const req = v
-      ? put(`/tlb_api/v1/servers/${encodeURIComponent(v.name)}`, { name, address: address.trim(), transport })
-      : post<{ name: string; client_name: string }>('/tlb_api/v1/servers', { name, address: address.trim(), transport, token: token.trim() })
+      ? put(`/tlb_api/v1/servers/${encodeURIComponent(v.name)}`, { name, address: address.trim(), transport, security })
+      : post<JoinReply>('/tlb_api/v1/servers', { name, address: address.trim(), transport, security, token: useToken ? token.trim() : '' })
     req
-      .then((r) => (toast(v ? `${name !== v.name ? `${v.name} renamed to ${name}` : `${v.name} saved`}; reconnecting` : `Enrolled with ${(r as { name: string }).name} as ${(r as { client_name: string }).client_name}; connecting`), onSaved(), onClose()))
+      .then((r) => {
+        const j = r as JoinReply
+        if (v) toast(`${name !== v.name ? `${v.name} renamed to ${name}` : `${v.name} saved`}; reconnecting`)
+        else if (j.pending && !j.code) toast(`${j.name} added. Its join queue is full right now; the agent keeps asking and shows the pairing code under Servers.`)
+        else if (j.pending) pairingInfo(j.name, j.code ?? '')
+        else toast(`Enrolled with ${j.name} as ${j.client_name}; connecting`)
+        onSaved()
+        onClose()
+      })
       .catch((e) => toast(e.message, true))
       .finally(() => setBusy(false))
   }
@@ -730,7 +826,7 @@ function ServerForm({ v, toast, onClose, onSaved }: { v?: ServerView; toast: Toa
         <>
           <button onClick={onClose}>Cancel</button>
           <button className="primary" disabled={!valid || busy} onClick={save}>
-            {busy ? (v ? 'Saving…' : 'Enrolling…') : v ? 'Save and reconnect' : 'Enroll and connect'}
+            {busy ? (v ? 'Saving…' : 'Sending…') : v ? 'Save and reconnect' : useToken ? 'Enroll and connect' : 'Ask to join'}
           </button>
         </>
       }
@@ -754,15 +850,39 @@ function ServerForm({ v, toast, onClose, onSaved }: { v?: ServerView; toast: Toa
             <option value="tls">TLS over TCP only</option>
           </select>
         </label>
+        <label className="full" title={SECURITY.find((x) => x.id === security)?.note}>
+          Data Encryption
+          <select value={security} onChange={(e) => setSecurity(e.target.value)}>
+            {SECURITY.map((x) => (
+              <option key={x.id} value={x.id} disabled={x.disabled} title={x.note}>
+                {x.label}
+              </option>
+            ))}
+          </select>
+        </label>
         <label className="full">
           Server address (host:port of its tunnel listener)
           <input value={address} onChange={(e) => setAddress(e.target.value)} placeholder="tunnel2.example.com:7443" className="mono" />
         </label>
-        {!v && (
+        {!v && !useToken && (
+          <p className="help full" style={{ margin: 0 }}>
+            The server's administrator approves this machine under <b>Requests</b>; it connects by itself once approved. You will see a pairing code to
+            compare with theirs.{' '}
+            <a href="#" onClick={(e) => (e.preventDefault(), setUseToken(true))}>
+              I have an enrollment token
+            </a>
+          </p>
+        )}
+        {!v && useToken && (
           <label className="full">
             One-time enrollment token
             <textarea rows={4} value={token} onChange={(e) => setToken(e.target.value)} placeholder="tlb1.en_…" className="mono" />
-            <span className="help">Created on that server (Clients → Enroll). Each server has its own certificate authority, so each needs its own token.</span>
+            <span className="help">
+              Created on that server (Clients → Enroll); no approval needed.{' '}
+              <a href="#" onClick={(e) => (e.preventDefault(), setUseToken(false), setToken(''))}>
+                Ask to join instead
+              </a>
+            </span>
           </label>
         )}
       </div>
@@ -770,35 +890,56 @@ function ServerForm({ v, toast, onClose, onSaved }: { v?: ServerView; toast: Toa
   )
 }
 
+/** pairingInfo tells the operator what happens after asking to join. */
+const pairingInfo = (server: string, code: string) =>
+  infoDialog(
+    <>
+      The request was sent to <b>{server}</b>. Its administrator approves this machine on that server under <b>Requests → Agents asking to join</b>.
+      <br />
+      <br />
+      Pairing code: <b className="mono" style={{ fontSize: '1.25em', letterSpacing: '.08em' }}>{code}</b>
+      <br />
+      It must match the code they see. The agent connects by itself once approved.
+    </>,
+    'Waiting For Approval'
+  )
+
+type JoinReply = { name: string; client_name: string; pending?: boolean; code?: string }
+
 function TokenForm({ v, toast, onClose, onSaved }: { v: ServerView; toast: Toast; onClose: () => void; onSaved: () => void }) {
   const [token, setToken] = useState('')
   const [busy, setBusy] = useState(false)
   const save = () => {
     setBusy(true)
-    post<{ client_name: string }>(`/tlb_api/v1/servers/${encodeURIComponent(v.name)}/enroll`, { token: token.trim() })
-      .then((r) => (toast(`Re-enrolled with ${v.name} as ${r.client_name}; reconnecting`), onSaved(), onClose()))
+    post<JoinReply>(`/tlb_api/v1/servers/${encodeURIComponent(v.name)}/enroll`, { token: token.trim() })
+      .then((r) =>
+        (r.pending ? pairingInfo(v.name, r.code ?? '') : toast(`Re-enrolled with ${v.name} as ${r.client_name}; reconnecting`),
+        onSaved(),
+        onClose())
+      )
       .catch((e) => toast(e.message, true))
       .finally(() => setBusy(false))
   }
   return (
     <Modal
-      title={`New enrollment token for ${v.name}`}
+      title={`Re-Enroll With ${v.name}`}
       onClose={onClose}
       actions={
         <>
           <button onClick={onClose}>Cancel</button>
-          <button className="primary" disabled={!TOKEN_RE.test(token.trim()) || busy} onClick={save}>
-            {busy ? 'Enrolling…' : 'Enroll and reconnect'}
+          <button className="primary" disabled={(token.trim() !== '' && !TOKEN_RE.test(token.trim())) || busy} onClick={save}>
+            {busy ? 'Sending…' : token.trim() ? 'Enroll and reconnect' : 'Ask to join again'}
           </button>
         </>
       }
     >
       <div className="stack" style={{ gap: 12 }}>
         <p className="notice" style={{ margin: 0 }}>
-          This replaces this machine's identity with <b>{v.name}</b> only ({v.address}). The other servers are not affected.
+          This replaces this machine's identity with <b>{v.name}</b> only ({v.address}); the other servers are not affected. Without a token,
+          this server stays disconnected until its administrator approves the new request.
         </p>
         <label>
-          One-time token
+          One-time token (optional)
           <textarea rows={4} value={token} onChange={(e) => setToken(e.target.value)} placeholder="tlb1.en_…" className="mono" autoFocus />
         </label>
         {v.ca_pin && (
@@ -811,14 +952,56 @@ function TokenForm({ v, toast, onClose, onSaved }: { v: ServerView; toast: Toast
   )
 }
 
+/** hostOf: the host part of "host:port" or "[v6]:port". */
+const hostOf = (a: string) => {
+  const i = a.lastIndexOf(':')
+  return i > 0 ? a.slice(0, i) : a
+}
+
+/** PublicAddrs: where users reach a service: each publishing server's host
+ * with each public port (protocol, copy button). */
+function PublicAddrs({ svc, servers, toast }: { svc: Service; servers: ServerStatus[]; toast: Toast }) {
+  if (!svc.endpoints?.length) return <span className="help">ports as on the server</span>
+  const via = servers.filter((x) => !svc.servers?.length || svc.servers.includes(x.name))
+  if (!via.length) return <span className="help">no server</span>
+  return (
+    <div className="pub-addrs">
+      {via.flatMap((x) =>
+        svc.endpoints!.map((e) => {
+          const a = `${hostOf(x.server)}:${e.port}`
+          const ok = x.services?.[svc.name]?.startsWith('accepted')
+          return (
+            <span key={x.name + e.port} className={'pub-addr' + (ok ? '' : ' off')} title={`${e.protocol} on ${x.name}${ok ? '' : ' (not published yet)'}`}>
+              <span className="pa-proto">{e.protocol}</span>
+              <code>{a}</code>
+              <button
+                type="button"
+                className="pa-copy"
+                aria-label={'Copy ' + a}
+                title={'Copy ' + a}
+                onClick={() => copyText(a).then((done) => (done ? toast(`${a} copied`) : toast(`Copy failed: select and copy ${a}`, true)))}
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <rect x="9" y="9" width="11" height="11" rx="2" />
+                  <path d="M5 15V5a2 2 0 0 1 2-2h8" />
+                </svg>
+              </button>
+              {via.length > 1 && <span className="pa-srv">{x.name}</span>}
+            </span>
+          )
+        })
+      )}
+    </div>
+  )
+}
+
 const modeLabel = (m?: string) => (m === 'none' ? 'unencrypted' : m === 'encrypt' || m === 'integrity' ? 'encrypted' : 'default')
 
 function ServicesTab({ st, toast }: { st: Status | null; toast: Toast }) {
   const { data, reload } = usePoll<Service[]>('/tlb_api/v1/services', 5000)
   const [edit, setEdit] = useState<Service | 'new' | null>(null)
-  const [tests, setTests] = useState<Record<string, string>>({})
-  const remove = (s: Service) =>
-    confirm(`Remove ${s.name}? It is unregistered from the server at once.`) &&
+  const remove = async (s: Service) =>
+    (await confirmDialog(`Remove ${s.name}?`, `Remove ${s.name}? It is unregistered from the server at once.`, { ok: 'Remove', danger: true })) &&
     del(`/tlb_api/v1/services/${encodeURIComponent(s.name)}`)
       .then(() => (toast(`${s.name} removed`), reload()))
       .catch((e) => toast(e.message, true))
@@ -830,33 +1013,29 @@ function ServicesTab({ st, toast }: { st: Status | null; toast: Toast }) {
       .catch((e) => toast(e.message, true))
   const toggle = (s: Service) => (s.disabled ? setEnabled(s, true) : setDisabling(s))
   const test = (s: Service) =>
-    post<{ ok: boolean; error?: string; ms: number }>(`/tlb_api/v1/services/${encodeURIComponent(s.name)}/test`).then((r) =>
-      setTests((t) => ({ ...t, [s.name]: r.ok ? `reachable (${r.ms.toFixed(1)} ms)` : `failed: ${r.error}` }))
-    )
+    post<{ ok: boolean; error?: string; ms: number }>(`/tlb_api/v1/services/${encodeURIComponent(s.name)}/test`)
+      .then((r) => toast(r.ok ? `${s.name}: ${s.target} answers (${r.ms.toFixed(1)} ms)` : `${s.name}: ${s.target} does not answer: ${r.error}`, !r.ok))
+      .catch((e) => toast(e.message, true))
   return (
-    <div className="panel">
-      <div className="between">
-        <h2 style={{ margin: 0 }}>Services on this agent</h2>
+    <div className="panel stack">
+      <div className="panel-head">
+        <div>
+          <h2>Services</h2>
+          <span className="sub">{data ? `${data.length} on this agent` : ''}</span>
+        </div>
         <button className="primary" onClick={() => setEdit('new')}>
-          Add service
+          <Icon name="plus" /> Add service
         </button>
       </div>
-      <p className="help">
-        Only these local ports are ever reachable through the tunnel. Give a new service its public ports (protocol and port); the server
-        administrator approves the request once. To add this machine to a service that already exists on the server, use the same name and
-        leave the ports empty. Changes apply at once.
-      </p>
       <div className="table-wrap">
         <table>
           <thead>
             <tr>
-              <th>Name</th>
-              <th>Local address</th>
-              <th>Public ports</th>
-              <th>Published through</th>
-              <th>Service health</th>
-              <th>Token health</th>
-              <th>Encryption</th>
+              <th>Service</th>
+              <th>Public address</th>
+              <th>Servers</th>
+              <th>Health</th>
+              <th>Token</th>
               <th />
             </tr>
           </thead>
@@ -864,58 +1043,31 @@ function ServicesTab({ st, toast }: { st: Status | null; toast: Toast }) {
             {data?.map((s) => (
               <tr key={s.name} className={s.disabled ? 'svc-off' : ''}>
                 <td>
-                  <b>{s.name}</b>
-                  {s.disabled && (
-                    <div>
-                      <Badge kind="neutral">disabled</Badge>
-                    </div>
-                  )}
+                  <div className="ident">
+                    <b>
+                      {s.name} {s.disabled && <Badge kind="neutral">disabled</Badge>}
+                      {s.data_mode === 'none' && <Badge kind="warn">unencrypted</Badge>}
+                    </b>
+                    <span className="id">{s.target}</span>
+                  </div>
                 </td>
-                <td className="mono">{s.target}</td>
                 <td>
-                  {s.endpoints?.length ? (
-                    <div className="row" style={{ gap: 4 }}>
-                      {s.endpoints.map((e) => (
-                        <span key={e.port} className="chip mono">
-                          {e.protocol} :{e.port}
-                        </span>
-                      ))}
-                    </div>
-                  ) : (
-                    <span className="help">as on the server</span>
-                  )}
+                  <PublicAddrs svc={s} servers={st?.servers ?? []} toast={toast} />
                 </td>
                 <td>
                   <ServerChips svc={s} servers={st?.servers ?? []} />
-                  {(st?.servers ?? [])
-                    .filter((x) => !s.disabled && x.state === 'connected' && x.services?.[s.name] && !x.services[s.name].startsWith('accepted'))
-                    .map((x) => (
-                      <div key={x.name} className={'help ' + (x.services![s.name].startsWith('pending') ? '' : 'warn-text')}>
-                        {(st?.servers?.length ?? 0) > 1 ? x.name + ': ' : ''}
-                        {x.services![s.name]}
-                      </div>
-                    ))}
                 </td>
+                <td>{s.disabled ? <span className="help">—</span> : <ServiceHealth h={s.health} />}</td>
+                <td>{s.disabled ? <span className="help">—</span> : <TokenHealth svc={s} servers={st?.servers ?? []} />}</td>
                 <td>
-                  {s.disabled ? <span className="help">not checked</span> : <ServiceHealth h={s.health} />}
-                  {tests[s.name] && <div className="help">test: {tests[s.name]}</div>}
-                </td>
-                <td>
-                  {s.disabled ? <span className="help">—</span> : <TokenHealth svc={s} servers={st?.servers ?? []} />}
-                </td>
-                <td>{s.data_mode === 'none' ? <Badge kind="warn">unencrypted</Badge> : <Badge kind="good">{modeLabel(s.data_mode)}</Badge>}</td>
-                <td>
-                  <div className="row end" style={{ flexWrap: 'nowrap' }}>
-                    <button className="small" onClick={() => test(s)}>
-                      Test
-                    </button>
-                    <button
-                      className={'small' + (s.disabled ? ' primary' : '')}
-                      title={s.disabled ? 'Publish this service again' : 'Stop publishing this service (kept in the list; no new connections, open ones finish)'}
+                  <div className="row-icons">
+                    <IconBtn icon="diagnostics" label={`Test: does ${s.target} answer?`} onClick={() => test(s)} />
+                    <IconBtn
+                      icon="power"
+                      on={!s.disabled}
+                      label={s.disabled ? 'Enable: publish this service again' : 'Disable: stop publishing (kept in the list; open connections finish)'}
                       onClick={() => toggle(s)}
-                    >
-                      {s.disabled ? 'Enable' : 'Disable'}
-                    </button>
+                    />
                     <IconBtn icon="view" label={`View ${s.name}`} onClick={() => setView(s)} />
                     <IconBtn icon="edit" label={`Edit ${s.name}`} onClick={() => setEdit(s)} />
                     <IconBtn icon="trash" label={`Remove ${s.name}`} onClick={() => remove(s)} />
@@ -929,6 +1081,7 @@ function ServicesTab({ st, toast }: { st: Status | null; toast: Toast }) {
       </div>
       {view && (
         <ServiceView
+          toast={toast}
           svc={data?.find((x) => x.name === view.name) ?? view}
           servers={st?.servers ?? []}
           onClose={() => setView(null)}
@@ -964,16 +1117,13 @@ function ServiceHealth({ h }: { h?: Service['health'] }) {
   if (!h) return <Badge kind="neutral">checking…</Badge>
   const since = dur(Date.now() / 1000 - h.since)
   return h.ok ? (
-    <div title={`Local target answers; checked ${dur(Date.now() / 1000 - h.checked)} ago`}>
-      <Badge kind="good">up</Badge> <span className="help">{h.ms.toFixed(1)} ms</span>
-      <div className="help">for {since}</div>
-    </div>
+    <span title={`Local target answers · up for ${since} · checked ${dur(Date.now() / 1000 - h.checked)} ago`}>
+      <Badge kind="good">up · {h.ms.toFixed(1)} ms</Badge>
+    </span>
   ) : (
-    <div title={h.error}>
+    <span title={`${h.error} · down for ${since}`}>
       <Badge kind="bad">down</Badge>
-      <div className="help warn-text">{h.error}</div>
-      <div className="help">for {since}</div>
-    </div>
+    </span>
   )
 }
 
@@ -1010,7 +1160,7 @@ function TokenHealth({ svc, servers }: { svc: Service; servers: ServerStatus[] }
 }
 
 /** ServiceView is the read-only summary of one service on this agent. */
-function ServiceView({ svc, servers, onClose, onEdit }: { svc: Service; servers: ServerStatus[]; onClose: () => void; onEdit: () => void }) {
+function ServiceView({ svc, servers, toast, onClose, onEdit }: { svc: Service; servers: ServerStatus[]; toast: Toast; onClose: () => void; onEdit: () => void }) {
   const on = servers.filter((x) => !svc.servers?.length || svc.servers.includes(x.name))
   return (
     <Modal
@@ -1029,23 +1179,13 @@ function ServiceView({ svc, servers, onClose, onEdit }: { svc: Service; servers:
     >
       <div className="grid cols-2">
         <div className="stack" style={{ gap: 6 }}>
-          <h3 style={{ margin: 0 }}>Local target</h3>
+          <h3 style={{ margin: 0 }}>Local Target</h3>
           <div className="mono">{svc.target}</div>
           {svc.disabled ? <Badge kind="neutral">disabled</Badge> : <ServiceHealth h={svc.health} />}
         </div>
         <div className="stack" style={{ gap: 6 }}>
-          <h3 style={{ margin: 0 }}>Public ports</h3>
-          {svc.endpoints?.length ? (
-            <div className="row" style={{ gap: 6 }}>
-              {svc.endpoints.map((e) => (
-                <span key={e.port} className="chip mono">
-                  {e.protocol} :{e.port}
-                </span>
-              ))}
-            </div>
-          ) : (
-            <span className="help">as defined on the server</span>
-          )}
+          <h3 style={{ margin: 0 }}>Public Address</h3>
+          <PublicAddrs svc={svc} servers={servers} toast={toast} />
           {svc.ssh_user && <span className="help">SSH gateway user: {svc.ssh_user}</span>}
           <span className="help">Encryption: {modeLabel(svc.data_mode)}</span>
         </div>
@@ -1150,7 +1290,6 @@ function ServiceForm({ svc, servers, toast, onClose, onSaved }: { svc: Service |
   return (
     <Modal
       title={svc ? `Edit ${svc.name}` : 'Add a local service'}
-      sub="A port on this machine, published through the TLB servers below"
       wide
       onClose={onClose}
       actions={
@@ -1163,15 +1302,13 @@ function ServiceForm({ svc, servers, toast, onClose, onSaved }: { svc: Service |
       }
     >
       <div className="form">
-        <label className="full">
+        <label className="full" title="A new name asks the server for a new service; an existing name joins it">
           Service name
           <input value={name} onChange={(e) => setName(e.target.value)} disabled={!!svc} placeholder="web" />
-          <span className="help">A new name asks the server for a new service; an existing name joins it.</span>
         </label>
-        <label>
+        <label title="Usually 127.0.0.1: the service runs on this machine">
           Local host
           <input value={host} onChange={(e) => setHost(e.target.value)} />
-          <span className="help">Usually 127.0.0.1: the service runs on this machine.</span>
         </label>
         <label>
           Local port
@@ -1185,7 +1322,7 @@ function ServiceForm({ svc, servers, toast, onClose, onSaved }: { svc: Service |
             const set = (v: Partial<{ protocol: string; port: string }>) => setEps(eps.map((x, j) => (j === i ? { ...x, ...v } : x)))
             return (
               <div key={i} className="ep-row">
-                <select value={e.protocol} onChange={(ev) => set({ protocol: ev.target.value })} aria-label="Protocol">
+                <select value={e.protocol} onChange={(ev) => set({ protocol: ev.target.value })} aria-label="Protocol" title={p?.note}>
                   <option value="" disabled>
                     Protocol…
                   </option>
@@ -1203,10 +1340,8 @@ function ServiceForm({ svc, servers, toast, onClose, onSaved }: { svc: Service |
                   placeholder={p?.default_port ? String(p.default_port) : 'port'}
                   aria-label="Public port"
                 />
-                <button className="small danger" onClick={() => setEps(eps.filter((_, j) => j !== i))} aria-label="Remove port">
-                  Remove
-                </button>
-                {p?.note && <span className="help ep-note">{p.note}</span>}
+                <IconBtn icon="trash" label="Remove this public port" onClick={() => setEps(eps.filter((_, j) => j !== i))} />
+
               </div>
             )
           })}
@@ -1313,19 +1448,14 @@ function ServiceForm({ svc, servers, toast, onClose, onSaved }: { svc: Service |
               )
             })}
           </div>
-          <span className="help">
-            The server creates a service token for this machine when it approves the service. It stays on this machine: only proofs of it are
-            exchanged, so this agent and the server each check the other before any traffic flows.
-          </span>
         </fieldset>
         <label className="full">
-          Encryption through the tunnel
+          Data Encryption
           <select value={mode} onChange={(e) => setMode(e.target.value)}>
-            <option value="">Agent default (Settings)</option>
-            <option value="encrypt">Encrypted (TLS 1.3 / QUIC)</option>
-            <option value="none">Unencrypted (plain TCP; the server must allow it for this client)</option>
+            <option value="">As the server</option>
+            <option value="none">Off</option>
+            <option value="encrypt">On</option>
           </select>
-          {mode === 'none' && <span className="help">Use only on trusted networks. The agent never serves encrypted services over the plain channel.</span>}
         </label>
         <label>
           Weight hint
@@ -1354,19 +1484,17 @@ function AgentNameCard({ current, toast, onSaved }: { current: string; toast: To
   }
   return (
     <div className="panel stack">
-      <h2 style={{ margin: 0 }}>This agent</h2>
-      <label>
-        Agent name
-        <input value={name} maxLength={64} onChange={(e) => setName(e.target.value)} placeholder={host || 'host name'} />
-        <span className="help">
-          Shown in this console. Empty uses the host name. Each server also has its own client name for this machine (set by that server's
-          administrator, on its Clients page):{' '}
-          {(st?.servers ?? [])
+      <h2 style={{ margin: 0 }}>This Agent</h2>
+      <label
+        title={`Shown in this console; empty = the host name. Client name on each server: ${
+          (st?.servers ?? [])
             .filter((s) => s.client_name)
             .map((s) => `${s.name}: ${s.client_name}`)
-            .join(', ') || 'none yet'}
-          .
-        </span>
+            .join(', ') || 'none yet'
+        }`}
+      >
+        Agent name
+        <input value={name} maxLength={64} onChange={(e) => setName(e.target.value)} placeholder={host || 'host name'} />
       </label>
       <div className="row end">
         <button className="primary" disabled={busy || name.trim() === current} onClick={save}>
@@ -1388,14 +1516,11 @@ function SettingsTab({ toast }: { toast: Toast }) {
     <div className="grid cols-2">
     <AgentNameCard current={data?.name ?? ''} toast={toast} onSaved={reload} />
     <div className="panel stack">
-      <h2 style={{ margin: 0 }}>GUI password (user admin)</h2>
+      <h2 style={{ margin: 0 }}>Password</h2>
       <PasswordForm />
     </div>
     <div className="panel stack">
-      <h2 style={{ margin: 0 }}>Connection defaults</h2>
-      <p className="help" style={{ margin: 0 }}>
-        Used by every server unless its own setting (Servers page) says otherwise. Server addresses are on the Servers page.
-      </p>
+      <h2 style={{ margin: 0 }}>Connection Defaults</h2>
       <label>
         Default transport
         <select value={v.transport || 'auto'} onChange={(e) => setV({ ...v, transport: e.target.value })}>
@@ -1405,15 +1530,18 @@ function SettingsTab({ toast }: { toast: Toast }) {
         </select>
       </label>
       <label>
-        Default encryption for services
-        <select value={v.data_mode || 'encrypt'} onChange={(e) => setV({ ...v, data_mode: e.target.value })}>
-          <option value="encrypt">Encrypted</option>
-          <option value="none">Unencrypted (server must allow it)</option>
+        Default Data Encryption
+        <select title="For servers and services without their own setting" value={v.data_mode || 'encrypt'} onChange={(e) => setV({ ...v, data_mode: e.target.value })}>
+          <option value="none">Off · handshake only (fastest)</option>
+          <option value="encrypt">On · fast cipher</option>
         </select>
-        <span className="help">Each service can override this on the Services tab.</span>
       </label>
       <div className="row end">
-        <button onClick={() => setV(data)}>Reset</button>
+        {data && (v.transport !== data.transport || v.data_mode !== data.data_mode) && (
+          <button className="ghost" onClick={() => setV(data)}>
+            Undo
+          </button>
+        )}
         <button
           className="primary"
           onClick={() =>
@@ -1425,6 +1553,9 @@ function SettingsTab({ toast }: { toast: Toast }) {
           Save and reconnect
         </button>
       </div>
+    </div>
+    <div style={{ gridColumn: '1 / -1' }}>
+      <FastPathPanel toast={toast} />
     </div>
     </div>
   )
@@ -1484,7 +1615,15 @@ function DiagTab() {
       .finally(() => setBusy(false))
   }
   useEffect(runChecks, [])
+  const [crypto, setCrypto] = useState<CryptoInfo | null>(null)
+  useEffect(() => {
+    get<{ crypto?: CryptoInfo }>('/tlb_api/v1/fastpath')
+      .then((v) => setCrypto(v.crypto ?? null))
+      .catch(() => {})
+  }, [])
   return (
+    <div className="stack">
+    {crypto && <EncryptionPanel c={crypto} />}
     <div className="panel">
       <div className="between">
         <h2 style={{ margin: 0 }}>Checks</h2>
@@ -1503,6 +1642,7 @@ function DiagTab() {
           ))}
         </tbody>
       </table>
+    </div>
     </div>
   )
 }

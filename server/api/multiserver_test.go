@@ -88,7 +88,7 @@ func TestAgentMultipleServers(t *testing.T) {
 	}
 
 	// dr is the only server publishing api: it cannot be removed.
-	if err := a.RemoveServer("dr"); err == nil || !strings.Contains(err.Error(), "api") {
+	if err := a.RemoveServer("dr", false); err == nil || !strings.Contains(err.Error(), "api") {
 		t.Fatalf("removing dr: %v", err)
 	}
 
@@ -136,7 +136,7 @@ func TestAgentMultipleServers(t *testing.T) {
 	// Edit a server (address unchanged, transport) through the same path the
 	// GUI uses: must not block and must reconnect.
 	done := make(chan error, 1)
-	go func() { done <- a.UpdateServer("mumbai", eB.cfg.Tunnel.Listen, "tls") }()
+	go func() { done <- a.UpdateServer("mumbai", eB.cfg.Tunnel.Listen, "tls", "") }()
 	select {
 	case err := <-done:
 		if err != nil {

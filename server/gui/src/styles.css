@@ -402,3 +402,63 @@ input[type='checkbox'] { width: 16px; height: 16px; accent-color: var(--accent);
 .mode-card.on { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent); }
 .mode-card input { margin-top: 2px; }
 @media (max-width: 760px) { .mode-cards { grid-template-columns: 1fr; } }
+
+/* Settings > Fast path: ports DPDK cannot take */
+tr.muted td { opacity: 0.55; }
+
+/* message / confirm dialogs (Dialog.tsx DialogHost) */
+.dlg-msg { display: flex; gap: 14px; align-items: flex-start; max-width: 560px; }
+.dlg-text { line-height: 1.5; white-space: pre-line; word-break: break-word; padding-top: 2px; }
+.dlg-text ul { margin: 6px 0 0; padding-left: 18px; }
+.dlg-icon svg { width: 30px; height: 30px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+.dlg-msg.info .dlg-icon, .dlg-msg.confirm .dlg-icon { color: var(--accent, #6ea8fe); }
+.dlg-msg.success .dlg-icon { color: var(--good, #3fb950); }
+.dlg-msg.warning .dlg-icon { color: var(--warn, #d29922); }
+.dlg-msg.error .dlg-icon { color: var(--bad, #f85149); }
+
+/* sign out, right of the user chip in every page header */
+.userbox .signout { display: inline-flex; align-items: center; justify-content: center; padding: 5px 8px; margin-left: -6px; }
+.userbox .signout svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+
+/* Overview: range, source note and Refresh share the page-header row */
+.topbar-right .dash-src { color: var(--muted); font-size: 12px; white-space: nowrap; }
+@media (max-width: 1100px) { .topbar-right .dash-src { display: none; } }
+
+/* address with a copy button (Overview header: agent connect addresses) */
+.head-sub { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; }
+.copy-addr { display: inline-flex; align-items: center; gap: 2px; padding: 1px 2px 1px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel); }
+.copy-addr code { font-size: 12px; color: var(--text); background: none; padding: 0; }
+.copy-addr a { text-decoration: none; }
+.copy-addr a code { color: var(--accent); }
+.copy-addr a:hover code { text-decoration: underline; }
+.copy-addr-btn { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; padding: 0; border: 0; background: none; color: var(--muted); cursor: pointer; border-radius: 4px; }
+.copy-addr-btn:hover { color: var(--accent); background: var(--panel-2); }
+.copy-addr-btn svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+/* one header row: the title side shrinks (its sub line wraps inside it);
+   the whole bar wraps only on narrow screens */
+.topbar { flex-wrap: nowrap; align-items: flex-start; }
+.topbar > div:first-child { flex: 1 1 auto; min-width: 0; }
+.topbar-right { flex: 0 0 auto; padding-top: 4px; }
+@media (max-width: 1000px) { .topbar { flex-wrap: wrap; } }
+/* tighter page top (user request): less space above and below the header */
+.main { padding-top: 10px; }
+.topbar { margin-bottom: 12px; }
+.topbar h1 { margin-top: 0; }
+.topbar-right { padding-top: 0; }
+@media (max-width: 1800px) { .topbar-right .dash-src { display: none; } }
+.head-sub .copy-addr code { font-size: 11.5px; }
+
+/* Requests: join requests and service requests side by side */
+.req-cols { align-items: start; }
+.req-col { min-width: 0; }
+.req-col h2 { margin-top: 0 !important; }
+
+.form.cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+@media (max-width: 900px) { .form.cols-3 { grid-template-columns: 1fr; } }
+.top-of { margin-top: 8px; font-size: 12px; color: var(--muted); }
+.datagrid-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.datagrid-bar input[type=search] { min-width: 220px; }
+.datagrid th.sortable { cursor: pointer; user-select: none; }
+.datagrid th.sortable:hover { color: var(--text); }
+.datagrid td.detail { max-width: 520px; overflow-wrap: anywhere; }
+.pager { display: flex; gap: 6px; align-items: center; justify-content: flex-end; margin-top: 10px; font-size: 13px; color: var(--muted); }

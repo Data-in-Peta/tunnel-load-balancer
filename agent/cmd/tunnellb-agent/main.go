@@ -16,6 +16,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/Data-in-Peta/tunnel-load-balancer/common/brand"
 	"io"
 	"log/slog"
 	"net/http"
@@ -33,6 +34,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/Data-in-Peta/tunnel-load-balancer/agent/api"
+	"github.com/Data-in-Peta/tunnel-load-balancer/common/cryptoinfo"
 	"github.com/Data-in-Peta/tunnel-load-balancer/common/proto"
 )
 
@@ -41,10 +43,16 @@ const usage = `usage: tunnellb-agent <command> [flags]
   run                       connect and serve (foreground, or under systemd / the Windows SCM)
   enroll                    -server host:port -token <one-time-token> [-server-name primary] [-data-mode encrypt|none]
   status                    state of the running agent, every server (-json)
+  join                      -server host:port [-server-name dr] [-security fast|pq1024]   ask the server to let this agent join (no token); its
+                            administrator approves it under Requests. Compare the pairing code printed here with theirs.
   token import              -token <one-time-token> [-server host:port] [-server-name dr]   (add or re-enroll a server, also while running)
   server list               configured servers and their identities
-  server set                -server-name dr [-server host:port] [-transport auto|quic|tls]
-  server remove             -server-name dr   (disconnects and deletes that server's identity)
+  server set                -server-name dr [-server host:port] [-transport auto|quic|tls] [-security fast|pq1024]
+                            -security: tunnel encryption to that server. fast (default) = X25519+ML-KEM-768 key exchange and
+                            the cipher both CPUs run fastest (AES-128-GCM / ChaCha20); pq1024 = ML-KEM-1024 key exchange.
+                            (enroll, token import and join take -security too)
+  server remove             -server-name dr [-disable-services]   (disconnects and deletes that server's identity;
+                            -disable-services: services published only through it are disabled instead of refusing)
   service add               -name web -target 127.0.0.1:8080 [-ports http:1080,https:10443] [-ssh-user jump] [-servers primary,dr]
                             [-data-mode encrypt|none] [-weight N] [-health-report]
   service set               -name web [-target host:port] [-ports ssh:1022 | -ports none] [-ssh-user jump] [-servers primary,dr | -servers all]
@@ -57,7 +65,7 @@ const usage = `usage: tunnellb-agent <command> [flags]
   protocols                 the protocols a public port can use
   service remove            -name web
   service enable | disable  -name web   (disabled: kept, but not published and no traffic)
-  service list
+  service list [-json]
   settings                  [-agent-name "Mumbai branch"] [-server host:port] [-transport auto|quic|tls] [-data-mode encrypt|none]
   gui-password              [-reset]   set (TUNNELLB_NEW_PASSWORD) or reset the GUI admin password
   gui                       open the agent web GUI (https://<host>:11111) with a login link
@@ -78,6 +86,7 @@ func main() {
 		if isService() { // the SCM starts the binary with the configured args; be safe
 			os.Args = append(os.Args, "run")
 		} else {
+			brand.Banner(os.Stderr, "tunnellb-agent "+agent.Version)
 			fmt.Fprint(os.Stderr, usage)
 			os.Exit(2)
 		}
@@ -85,6 +94,7 @@ func main() {
 	cmd, args := os.Args[1], os.Args[2:]
 	if cmd == "service" || cmd == "token" || cmd == "server" {
 		if len(args) == 0 {
+			brand.Banner(os.Stderr, "tunnellb-agent "+agent.Version)
 			fmt.Fprint(os.Stderr, usage)
 			os.Exit(2)
 		}
@@ -96,12 +106,14 @@ func main() {
 	token := fs.String("token", "", "enrollment token (enroll)")
 	mode := fs.String("data-mode", "", "encrypt | none (enroll, service, settings)")
 	transportFlag := fs.String("transport", "", "auto | quic | tls (settings)")
+	securityFlag := fs.String("security", "", "fast | pq1024: tunnel encryption to the server (enroll, join, server set)")
 	name := fs.String("name", "", "service name")
 	target := fs.String("target", "", "local target host:port")
 	weight := fs.Int("weight", 0, "instance weight hint")
 	hr := fs.Bool("health-report", false, "agent probes the target and reports health")
 	asJSON := fs.Bool("json", false, "JSON output")
 	tail := fs.Int("tail", 100, "log lines")
+	disableServices := fs.Bool("disable-services", false, "server remove: also disable services published only through that server")
 	reset := fs.Bool("reset", false, "gui-password: back to the default admin password")
 	agentName := fs.String("agent-name", "\x00", "settings: this agent's own name (\"\" = host name)")
 	serverName := fs.String("server-name", "", "server label (enroll, token import, server, connect)")
@@ -113,17 +125,20 @@ func main() {
 
 	switch cmd {
 	case "version":
-		fmt.Println("tunnellb-agent", agent.Version, runtime.GOOS+"/"+runtime.GOARCH)
+		brand.Banner(os.Stdout, "tunnellb-agent "+agent.Version+" ("+runtime.GOOS+"/"+runtime.GOARCH+")")
 	case "enroll":
 		cfg, err := agent.LoadConfig(*cfgPath)
 		if err != nil {
-			cfg = &agent.Config{Transport: "auto", DataMode: proto.ModeEncrypt, StateDir: agent.DefaultStateDir(), LogLevel: "info"}
+			cfg = &agent.Config{Transport: "auto", DataMode: proto.ModeNone, StateDir: agent.DefaultStateDir(), LogLevel: "info"}
 		}
 		if *mode != "" {
 			cfg.DataMode = *mode
 		}
 		resp, sn := enrollOffline(cfg, *serverName, *srv, *token)
 		if err := cfg.Save(*cfgPath); err != nil {
+			fatal(err)
+		}
+		if err := agent.FixOwnership(cfg, *cfgPath); err != nil {
 			fatal(err)
 		}
 		fmt.Printf("enrolled with server %s as %q (%s); identity in %s; config %s\n", sn, resp.ClientName, resp.ClientID, cfg.ServerDir(sn), *cfgPath)
@@ -263,19 +278,63 @@ func main() {
 				b, lerr = local(cfg, "POST", "/tlb_api/v1/enroll", map[string]string{"server": *srv, "token": *token})
 			}
 			if lerr == nil {
-				var r map[string]string
+				var r map[string]any
 				json.Unmarshal(b, &r)
+				setSecurity(*cfgPath, *serverName, *srv, *securityFlag)
 				fmt.Printf("enrolled as %q; connecting\n", r["client_name"])
 				return
 			} else if !isUnreachable(lerr) {
 				fatal(lerr)
 			}
 		} else {
-			cfg = &agent.Config{Transport: "auto", DataMode: proto.ModeEncrypt, StateDir: agent.DefaultStateDir(), LogLevel: "info"}
+			cfg = &agent.Config{Transport: "auto", DataMode: proto.ModeNone, StateDir: agent.DefaultStateDir(), LogLevel: "info"}
 		}
 		resp, sn := enrollOffline(cfg, *serverName, *srv, *token)
+		securityOffline(cfg, sn, *securityFlag)
 		saveCfg(cfg, *cfgPath)
 		fmt.Printf("enrolled with server %s as %q (%s); start the agent to connect\n", sn, resp.ClientName, resp.ClientID)
+	case "join":
+		if *srv == "" && *serverName == "" {
+			fatal(errors.New("need -server host:port (and -server-name for a further server)"))
+		}
+		cfg, err := agent.LoadConfig(*cfgPath)
+		if err == nil {
+			var b []byte
+			var lerr error
+			if _, ok := cfg.ServerByName(*serverName); ok && *serverName != "" {
+				b, lerr = local(cfg, "POST", "/tlb_api/v1/servers/"+url.PathEscape(*serverName)+"/enroll", map[string]string{})
+			} else if *serverName != "" {
+				b, lerr = local(cfg, "POST", "/tlb_api/v1/servers", map[string]string{"name": *serverName, "address": *srv})
+			} else {
+				b, lerr = local(cfg, "POST", "/tlb_api/v1/enroll", map[string]string{"server": *srv})
+			}
+			if lerr == nil {
+				var r struct {
+					Code       string `json:"code"`
+					Pending    bool   `json:"pending"`
+					ClientName string `json:"client_name"`
+					Note       string `json:"note"`
+				}
+				json.Unmarshal(b, &r)
+				setSecurity(*cfgPath, *serverName, *srv, *securityFlag)
+				if r.Pending && r.Code == "" {
+					fmt.Printf("server added, but it is not taking join requests right now (%s).\nThe agent keeps asking; `tunnellb-agent status` shows the pairing code once the request is in.\n", r.Note)
+				} else if r.Pending {
+					fmt.Printf("join request sent; pairing code %s\nAsk the server administrator to approve it (Requests) and check the code matches.\nThe agent connects by itself once approved (tunnellb-agent status).\n", r.Code)
+				} else {
+					fmt.Printf("approved as %q; connecting\n", r.ClientName)
+				}
+				return
+			} else if !isUnreachable(lerr) {
+				fatal(lerr)
+			}
+		} else {
+			cfg = &agent.Config{Transport: "auto", DataMode: proto.ModeNone, StateDir: agent.DefaultStateDir(), LogLevel: "info"}
+		}
+		resp, sn := joinOffline(cfg, *serverName, *srv)
+		securityOffline(cfg, sn, *securityFlag)
+		saveCfg(cfg, *cfgPath)
+		fmt.Printf("join request sent to server %s; pairing code %s\nAsk its administrator to approve it (Requests); start the agent and it connects once approved.\n", sn, resp.Code)
 	case "server list":
 		cfg := mustCfg(*cfgPath)
 		var views []agent.ServerView
@@ -315,6 +374,13 @@ func main() {
 				sv.Transport = ""
 			}
 		}
+		if *securityFlag != "" {
+			p, err := cryptoinfo.NormProfile(strings.Replace(*securityFlag, "default", "", 1))
+			if err != nil {
+				fatal(err)
+			}
+			sv.Security = p
+		}
 		if _, err := local(cfg, "PUT", "/tlb_api/v1/servers/"+url.PathEscape(sv.Name), sv); err == nil {
 			fmt.Println("saved; reconnecting")
 			return
@@ -334,7 +400,11 @@ func main() {
 		if *serverName == "" {
 			fatal(errors.New("need -server-name"))
 		}
-		if _, err := local(cfg, "DELETE", "/tlb_api/v1/servers/"+url.PathEscape(*serverName), nil); err == nil {
+		q := ""
+		if *disableServices {
+			q = "?disable_services=1"
+		}
+		if _, err := local(cfg, "DELETE", "/tlb_api/v1/servers/"+url.PathEscape(*serverName)+q, nil); err == nil {
 			fmt.Println("server removed")
 			return
 		} else if !isUnreachable(err) {
@@ -464,6 +534,14 @@ func main() {
 		if b, err := local(cfg, "GET", "/tlb_api/v1/services", nil); err == nil {
 			json.Unmarshal(b, &svcs)
 		}
+		if *asJSON {
+			if svcs == nil {
+				svcs = []agent.ServiceConfig{}
+			}
+			out, _ := json.MarshalIndent(svcs, "", "  ")
+			fmt.Println(string(out))
+			return
+		}
 		for _, s := range svcs {
 			dm := s.DataMode
 			if dm == "" {
@@ -551,6 +629,7 @@ func main() {
 		}
 		fmt.Println("ok")
 	default:
+		brand.Banner(os.Stderr, "tunnellb-agent "+agent.Version)
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
 	}
@@ -597,6 +676,14 @@ func printStatus(b []byte) {
 		}
 		fmt.Printf("  state:      %s\n  transport:  %s\n  data mode:  %s\n  client:     %s\n  session:    %s\n",
 			s.State, s.Transport, s.DataMode, client, s.SessionID)
+		if s.Cipher != "" {
+			fmt.Printf("  encryption: %s key exchange, %s, %s (profile %s)\n", s.KeyExchange, s.Cipher, s.Offload, s.Security)
+		}
+		if s.Join == "waiting" {
+			fmt.Printf("  join:       waiting for the server administrator (Requests); pairing code %s\n", s.PairCode)
+		} else if s.Join == "rejected" {
+			fmt.Printf("  join:       rejected; ask again with: tunnellb-agent join -server-name %s\n", s.Name)
+		}
 		if s.ConnectedAt > 0 {
 			fmt.Printf("  connected:  %s\n", time.Unix(s.ConnectedAt, 0).Format(time.RFC3339))
 		}
@@ -617,6 +704,31 @@ func printStatus(b []byte) {
 		}
 	}
 	fmt.Printf("\nversion:    %s\n", st.Version)
+}
+
+// joinOffline adds or updates a server in cfg and sends it a join request.
+func joinOffline(cfg *agent.Config, name, address string) (*proto.EnrollResponse, string) {
+	if name == "" {
+		name = agent.DefaultServer
+		for _, sv := range cfg.Servers {
+			if strings.EqualFold(sv.Address, address) {
+				name = sv.Name
+			}
+		}
+	}
+	if address != "" {
+		cfg.UpsertServer(name, address)
+	}
+	if err := cfg.Validate(); err != nil {
+		fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	resp, err := agent.RequestJoin(ctx, cfg, name)
+	if err != nil {
+		fatal(err)
+	}
+	return resp, name
 }
 
 // enrollOffline adds or updates a server in cfg and enrolls with it.
@@ -751,6 +863,10 @@ func saveCfg(cfg *agent.Config, path string) {
 	if err := cfg.Save(path); err != nil {
 		fatal(err)
 	}
+	// Run as root while the service is stopped: leave nothing it cannot read.
+	if err := agent.FixOwnership(cfg, path); err != nil {
+		fatal(err)
+	}
 }
 
 func defaultConfig() string {
@@ -791,4 +907,43 @@ func openBrowser(u string) {
 		c = exec.Command("xdg-open", u)
 	}
 	c.Start()
+}
+
+// setSecurity sets the encryption profile of a server the running agent
+// just added (by name, or by its address).
+func setSecurity(cfgPath, name, address, security string) {
+	if security == "" {
+		return
+	}
+	p, err := cryptoinfo.NormProfile(security)
+	if err != nil {
+		fatal(err)
+	}
+	cfg := mustCfg(cfgPath)
+	for _, sv := range cfg.Servers {
+		if (name != "" && sv.Name == name) || (name == "" && strings.EqualFold(sv.Address, address)) {
+			sv.Security = p
+			if _, err := local(cfg, "PUT", "/tlb_api/v1/servers/"+url.PathEscape(sv.Name), sv); err != nil {
+				fatal(err)
+			}
+			fmt.Printf("encryption to %s: %s\n", sv.Name, p)
+			return
+		}
+	}
+}
+
+// securityOffline sets the profile in a configuration the agent is not running with.
+func securityOffline(cfg *agent.Config, name, security string) {
+	if security == "" {
+		return
+	}
+	p, err := cryptoinfo.NormProfile(security)
+	if err != nil {
+		fatal(err)
+	}
+	for i := range cfg.Servers {
+		if cfg.Servers[i].Name == name {
+			cfg.Servers[i].Security = p
+		}
+	}
 }

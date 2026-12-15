@@ -1,28 +1,27 @@
 # Organization: Data in Peta
 # Author: Arpana Shrivastva
-# /etc/tunnellb/agent.yaml - TunnelLB agent. `tunnellb-agent enroll` (or the
-# agent GUI, Servers page) fills in servers; services can be edited here, with
-# `tunnellb-agent service add`, or in the GUI.
+# /etc/tunnellb/agent.yaml - TunnelLB agent. Add servers in the agent GUI
+# (Servers > Add server: the server's administrator approves this machine) or
+# with `tunnellb-agent join -server host:7443 -server-name primary`; add
+# services in the GUI or with `tunnellb-agent service add`.
 
-# One tunnel per TunnelLB server; each server needs its own enrollment token
-# (it has its own CA). The older single `server: host:port` still works and
-# becomes the server named "default".
-servers:
-  - name: primary
-    address: tunnel.example.com:7443
+# One tunnel per TunnelLB server (each has its own CA and identity).
+servers: []
+  # - name: primary
+  #   address: tunnel.example.com:7443
   # - name: dr                      # a second public entry point (HA) or a
   #   address: tunnel2.example.com:7443   # separate public IP for some services
   #   transport: tls                # per-server override of the default below
 transport: auto          # default: auto (QUIC, falls back to TLS/TCP) | quic | tls
-data_mode: encrypt       # encrypt | integrity | none (the server must allow it)
+data_mode: none          # none = tunnel only, lowest CPU (default) | encrypt; per server: servers[].security (none | fast | pq1024)
 state_dir: /var/lib/tunnellb-agent
 log_level: info
 
 # Only these local targets are ever dialled.
-services:
-  - name: web
-    target: 127.0.0.1:8080
-    # servers: [primary, dr]        # publish through these servers only; omitted = every server
+services: []
+  # - name: web
+  #   target: 127.0.0.1:8080
+  #   servers: [primary, dr]        # publish through these servers only; omitted = every server
   # - name: ssh-admin
   #   target: 127.0.0.1:22
   #   servers: [primary]

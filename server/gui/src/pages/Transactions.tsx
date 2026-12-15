@@ -69,14 +69,14 @@ export default function Transactions() {
       <div className="grid cols-4">
         <Stat label="Transactions" value={total.toLocaleString()} hint={`in the last ${range}`} />
         <Stat label="Failed" value={failed.toLocaleString()} hint={total ? `${((failed / total) * 100).toFixed(2)} % of all` : '—'} />
-        <Stat label="Median duration" value={byResult.length ? ms(weighted(byResult, 'p50_ms')) : '—'} hint="weighted by result" />
+        <Stat label="Median Duration" value={byResult.length ? ms(weighted(byResult, 'p50_ms')) : '—'} hint="weighted by result" />
         <Stat label="Traffic" value={bytes(byResult.reduce((n, g) => n + g.bytes_in + g.bytes_out, 0))} hint="in + out" />
       </div>
 
       <div className="grid cols-3">
-        <GroupTable title="By result" rows={byResult} render={(k) => <ResultBadge r={k} />} onPick={(k) => setResult(k)} />
-        <GroupTable title="By service" rows={sum.data?.by_service ?? []} render={(k) => k || <span className="help">(no route)</span>} onPick={(k) => setService(k)} />
-        <GroupTable title="By backend client" rows={sum.data?.by_backend ?? []} render={(k) => k || <span className="help">(none)</span>} />
+        <GroupTable title="By Result" rows={byResult} render={(k) => <ResultBadge r={k} />} onPick={(k) => setResult(k)} />
+        <GroupTable title="By Service" rows={sum.data?.by_service ?? []} render={(k) => k || <span className="help">(no route)</span>} onPick={(k) => setService(k)} />
+        <GroupTable title="By Backend Client" rows={sum.data?.by_backend ?? []} render={(k) => k || <span className="help">(none)</span>} />
       </div>
 
       <div className="panel">
@@ -169,6 +169,9 @@ function weighted(rows: Group[], k: 'p50_ms' | 'p95_ms') {
 }
 
 function GroupTable({ title, rows, render, onPick }: { title: string; rows: Group[]; render: (k: string) => React.ReactNode; onPick?: (k: string) => void }) {
+  const [all, setAll] = useState(false)
+  const TOP = 10
+  const sorted = [...rows].sort((a, b) => b.count - a.count)
   return (
     <div className="panel table-wrap">
       <h2>{title}</h2>
@@ -182,7 +185,7 @@ function GroupTable({ title, rows, render, onPick }: { title: string; rows: Grou
           </tr>
         </thead>
         <tbody>
-          {rows.map((g) => (
+          {(all ? sorted : sorted.slice(0, TOP)).map((g) => (
             <tr key={g.key} className={onPick ? 'click' : ''} onClick={() => onPick?.(g.key)}>
               <td>{render(g.key)}</td>
               <td className="num">{g.count.toLocaleString()}</td>
@@ -193,6 +196,11 @@ function GroupTable({ title, rows, render, onPick }: { title: string; rows: Grou
         </tbody>
       </table>
       {rows.length === 0 && <Empty>No data.</Empty>}
+      {rows.length > TOP && (
+        <button className="small" style={{ marginTop: 8 }} onClick={() => setAll(!all)}>
+          {all ? `Top ${TOP} only` : `Show all ${rows.length}`}
+        </button>
+      )}
     </div>
   )
 }

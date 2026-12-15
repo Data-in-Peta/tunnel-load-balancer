@@ -295,3 +295,16 @@ input[type='checkbox'] { width: 16px; height: 16px; accent-color: var(--accent);
   .main { padding: 16px; }
   .cols-4, .cols-2, .form { grid-template-columns: 1fr; }
 }
+
+/* Settings > Fast path: ports DPDK cannot take */
+tr.muted td { opacity: 0.55; }
+
+/* message / confirm dialogs (Dialog.tsx DialogHost) */
+.dlg-msg { display: flex; gap: 14px; align-items: flex-start; max-width: 560px; }
+.dlg-text { line-height: 1.5; white-space: pre-line; word-break: break-word; padding-top: 2px; }
+.dlg-text ul { margin: 6px 0 0; padding-left: 18px; }
+.dlg-icon svg { width: 30px; height: 30px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+.dlg-msg.info .dlg-icon, .dlg-msg.confirm .dlg-icon { color: var(--accent, #6ea8fe); }
+.dlg-msg.success .dlg-icon { color: var(--good, #3fb950); }
+.dlg-msg.warning .dlg-icon { color: var(--warn, #d29922); }
+.dlg-msg.error .dlg-icon { color: var(--bad, #f85149); }

@@ -1,0 +1,365 @@
+#!/bin/bash
+# Organization: Data in Peta
+# Author: Arpana Shrivastva
+# tunnellb-dataplane - start/stop helper for TunnelLB's VPP fast path.
+# Driven by tunnellb-dataplane.service; reads /etc/tunnellb/dataplane.conf.
+#
+#   prestart   hugepages, bind the public/data ports (and every other port of
+#              the public NIC), write startup.conf
+#   poststart  wait for VPP, pair the public port with a kernel tap (linux-cp),
+#              move the public address/default route to that tap, punt host
+#              UDP/TCP to it, enable the tunnellb node
+#   stoppost   give the public port back to its kernel driver (NetworkManager
+#              or ifupdown then restores the old configuration)
+#   status     VPP interfaces, linux-cp pairs, the tap's addresses
+#
+# Host traffic path: NIC -> VPP (ARP, ICMP answered by VPP) -> anything VPP
+# does not consume (SSH, the TunnelLB GUI/API, tunnel ports, ...) is punted to
+# the tap twin -> kernel socket. Replies: kernel -> tap -> VPP -> NIC.
+set -euo pipefail
+export PATH=$PATH:/sbin:/usr/sbin
+
+CONF="${TUNNELLB_DATAPLANE_CONF:-/etc/tunnellb/dataplane.conf}"
+VPP_PREFIX="${TUNNELLB_VPP:-/usr/local/lib/dip/tunnellb/vpp}"
+DPDK_PREFIX="${TUNNELLB_DPDK:-/usr/local/lib/dip/dpdk}"
+PLUGIN_DIR="${TUNNELLB_PLUGINS:-/usr/local/lib/dip/tunnellb/plugins}"
+SBIN="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+RUN=/run/tunnellb-dataplane
+STATE=/var/lib/tunnellb-dataplane
+LOGDIR=/var/log/tunnellb
+MULTIARCH="$(gcc -print-multiarch 2>/dev/null || echo x86_64-linux-gnu)"
+
+PUB_PCI="" PUB_NAME=pub0 PUB_HOST_IF=tlb-pub PUB_ADDR="" PUB_GW="" PUB_METRIC=100 PUB_MTU=1500
+DATA_PCI="" CRYPTO_PCI="" HUGEPAGES_2M=512 VPP_MAIN_CORE=1 VPP_WORKERS=0 VPP_BUFFERS=32768 PUB_RX_QUEUES=1 FASTPATH_ENABLED=yes
+TLB_ENABLE_ON_PUB=yes
+# shellcheck source=/dev/null
+[ -f "${CONF}" ] && . "${CONF}"
+
+log() { echo "[tunnellb-dataplane] $*"; }
+die() { echo "[tunnellb-dataplane] ERROR: $*" >&2; exit 1; }
+vppctl() { "${VPP_PREFIX}/bin/vppctl" -s "${RUN}/cli.sock" "$@"; }
+
+# The port's default-route metric before VPP takes it: the tap twin gets the
+# same one, and a NetworkManager profile with an automatic metric (-1) is
+# pinned to it, so the port comes back with the same priority on stop
+# (otherwise NM hands out the next free metric and another port's default
+# route wins).
+remember_pub_route() {
+  local dev="/sys/bus/pci/devices/${PUB_PCI}" ifname m conn cur
+  ifname="$(ls "${dev}/net" 2>/dev/null | head -n1 || true)"
+  [ -n "${ifname}" ] || return 0
+  m="$(ip -4 route show default dev "${ifname}" 2>/dev/null | sed -n 's/.* metric \([0-9]*\).*/\1/p' | head -n1)"
+  [ -n "${m}" ] || return 0
+  echo "${m}" > "${STATE}/pub.metric"
+  command -v nmcli >/dev/null || return 0
+  conn="$(nmcli -g GENERAL.CONNECTION device show "${ifname}" 2>/dev/null || true)"
+  [ -n "${conn}" ] || return 0
+  cur="$(nmcli -g ipv4.route-metric connection show "${conn}" 2>/dev/null || true)"
+  if [ "${cur}" = "-1" ]; then
+    nmcli connection modify "${conn}" ipv4.route-metric "${m}" &&
+      log "NetworkManager profile '${conn}': route metric pinned to ${m}"
+  fi
+}
+
+# The public port's NIC must be on the userspace driver as a whole: every
+# other Ethernet function in PUB_PCI's slot goes to the same driver. Their
+# kernel drivers are saved in ${STATE}/pub.siblings ("<pci> <driver>") for
+# stoppost. VPP still only takes PUB_PCI and DATA_PCI (dpdk dev list).
+bind_pub_siblings() {
+  local udrv dev pci drv ifname
+  udrv="$(basename "$(readlink -f "/sys/bus/pci/devices/${PUB_PCI}/driver" 2>/dev/null)" 2>/dev/null || true)"
+  case "${udrv}" in vfio-pci|uio_pci_generic|igb_uio) ;; *) return 0 ;; esac
+  for dev in /sys/bus/pci/devices/"${PUB_PCI%.*}".*; do
+    [ -d "${dev}" ] || continue
+    pci="$(basename "${dev}")"
+    [ "${pci}" = "${PUB_PCI}" ] && continue
+    case "$(cat "${dev}/class")" in 0x0200*) ;; *) continue ;; esac
+    drv="$(basename "$(readlink -f "${dev}/driver" 2>/dev/null)" 2>/dev/null || true)"
+    case "${drv}" in "${udrv}"|vfio-pci|uio_pci_generic|igb_uio|mlx5_core) continue ;; esac
+    ifname="$(ls "${dev}/net" 2>/dev/null | head -n1 || true)"
+    if [ -n "${ifname}" ] && {
+         [ -n "$(ip -4 -o addr show dev "${ifname}" 2>/dev/null)" ] ||
+         ip -4 route show default 2>/dev/null | grep -qw "dev ${ifname}"; }; then
+      log "WARN: skip ${pci} (${ifname}): has an IPv4 address / default route (management port)"
+      continue
+    fi
+    sed -i "/^${pci} /d" "${STATE}/pub.siblings" 2>/dev/null || true
+    [ -n "${drv}" ] && echo "${pci} ${drv}" >> "${STATE}/pub.siblings"
+    [ -n "${ifname}" ] && ip link set "${ifname}" down 2>/dev/null || true
+    log "binding ${pci} (${ifname:-?}, ${drv:-no driver}, same NIC as ${PUB_PCI}) -> ${udrv}"
+    python3 "${DPDK_PREFIX}/bin/dpdk-devbind.py" --bind="${udrv}" "${pci}" || log "WARN: bind ${pci} failed"
+  done
+}
+
+return_pub_siblings() {
+  local pci drv cur
+  [ -f "${STATE}/pub.siblings" ] || return 0
+  while read -r pci drv; do
+    [ -n "${pci}" ] && [ -n "${drv}" ] && [ -d "/sys/bus/pci/devices/${pci}" ] || continue
+    cur="$(basename "$(readlink -f "/sys/bus/pci/devices/${pci}/driver" 2>/dev/null)" 2>/dev/null || true)"
+    [ "${cur}" = "${drv}" ] && continue
+    log "returning ${pci} to ${drv}"
+    modprobe "${drv}" 2>/dev/null || true
+    python3 "${DPDK_PREFIX}/bin/dpdk-devbind.py" --bind="${drv}" "${pci}" || log "WARN: rebind ${pci} failed"
+  done < "${STATE}/pub.siblings"
+  rm -f "${STATE}/pub.siblings"
+}
+
+prestart() {
+  [ -x "${VPP_PREFIX}/bin/vpp" ] || die "VPP not installed at ${VPP_PREFIX}"
+  [ -f "${PLUGIN_DIR}/tunnellb_plugin.so" ] || die "tunnellb_plugin.so not in ${PLUGIN_DIR}"
+  [ -n "${PUB_PCI}" ] || die "PUB_PCI not set in ${CONF}"
+  [ -n "${PUB_ADDR}" ] || die "PUB_ADDR not set in ${CONF}"
+  mkdir -p "${RUN}" "${STATE}" "${LOGDIR}"
+  remember_pub_route
+  TUNNELLB_DP_STATE="${STATE}" TUNNELLB_DPDK="${DPDK_PREFIX}" \
+    TUNNELLB_DATAPLANE_CONF="${CONF}" "${SBIN}/bind_nics.sh"
+  bind_pub_siblings
+
+  [ "${FASTPATH_ENABLED}" = yes ] || die "fast path disabled in ${CONF} (FASTPATH_ENABLED=${FASTPATH_ENABLED})"
+  local devs="" pci workers="" ncpu last unix_extra=""
+  ncpu="$(nproc)"
+  # CPU use. Balanced without per-queue RX interrupts: VPP worker threads
+  # can only busy-poll, so the main thread does RX and sleeps between polls.
+  if [ "${CPU_MODE:-balanced}" != performance ] && ! has_msix "${PUB_PCI}"; then
+    [ "${VPP_WORKERS:-0}" -gt 0 ] && log "balanced CPU use: ${PUB_PCI} has no MSI-X, RX on the main thread (VPP_WORKERS=${VPP_WORKERS} not used)"
+    VPP_WORKERS=0
+    unix_extra="  poll-sleep-usec ${VPP_POLL_SLEEP_USEC:-100}"
+  fi
+  if [ "${VPP_WORKERS:-0}" -gt 0 ]; then
+    last=$((VPP_MAIN_CORE + VPP_WORKERS))
+    [ "${last}" -lt "${ncpu}" ] || die "VPP_WORKERS=${VPP_WORKERS} needs cores up to ${last}; host has ${ncpu}"
+    workers="corelist-workers $((VPP_MAIN_CORE + 1))-${last}"
+  fi
+  devs+="  dev ${PUB_PCI} { name ${PUB_NAME} num-rx-queues ${PUB_RX_QUEUES} }"$'\n'
+  for pci in ${DATA_PCI}; do devs+="  dev ${pci} { num-rx-queues ${PUB_RX_QUEUES} }"$'\n'; done
+  # Crypto accelerators (QAT VFs, AMD CCP): DPDK cryptodevs for VPP's
+  # dpdk_cryptodev engine (bind_nics.sh bound them to vfio-pci).
+  case "${CRYPTO_OFFLOAD:-auto}" in
+    auto | qat) for pci in ${CRYPTO_PCI}; do devs+="  dev ${pci}"$'\n'; done ;;
+  esac
+  cat > "${RUN}/startup.conf" <<EOF
+# generated by tunnellb-dataplane from ${CONF}; do not edit
+unix {
+  nodaemon
+  cli-listen ${RUN}/cli.sock
+  log ${LOGDIR}/vpp.log
+  full-coredump
+${unix_extra}
+}
+api-segment { prefix tunnellb }
+socksvr { socket-name ${RUN}/api.sock }
+statseg { socket-name ${RUN}/stats.sock }
+cpu { main-core ${VPP_MAIN_CORE} ${workers} }
+memory { main-heap-size 1G main-heap-page-size 4k }
+buffers { buffers-per-numa ${VPP_BUFFERS} default data-size 2048 }
+dpdk {
+  dev default { num-rx-desc 1024 num-tx-desc 1024 }
+${devs}}
+plugins {
+  path ${VPP_PREFIX}/lib/${MULTIARCH}/vpp_plugins:${PLUGIN_DIR}
+  plugin default { disable }
+  plugin dpdk_plugin.so { enable }
+  plugin tap_plugin.so { enable }
+  plugin linux_cp_plugin.so { enable }
+  plugin linux_nl_plugin.so { enable }
+  plugin ping_plugin.so { enable }
+  plugin crypto_native_plugin.so { enable }
+  plugin crypto_openssl_plugin.so { enable }
+  plugin tunnellb_plugin.so { enable }
+}
+linux-cp {
+  lcp-sync
+  lcp-auto-subint
+}
+logging {
+  default-log-level info
+  default-syslog-log-level notice
+}
+EOF
+  log "startup.conf written, public port ${PUB_PCI} -> ${PUB_NAME}"
+}
+
+# has_msix PCI: the port has an MSI-X capability (per-queue interrupts).
+# Walks the PCI capability list (root reads the whole config space).
+# apply_crypto picks the crypto engine for IPsec/ESP (CRYPTO_OFFLOAD):
+# auto/qat -> dpdk_cryptodev (QAT / CCP, async) when a cryptodev came up;
+# cpu (and the fallback) -> VPP's native engine on AES-NI / VAES; software
+# or no AES instructions -> OpenSSL. Writes the choice to ${STATE}/crypto.
+apply_crypto() {
+  local mode="${CRYPTO_OFFLOAD:-auto}" engine="" why=""
+  if [ "${mode}" = auto ] || [ "${mode}" = qat ]; then
+    if [ -n "${CRYPTO_PCI}" ] && vppctl show crypto engines 2>/dev/null | grep -q dpdk_cryptodev &&
+      vppctl show cryptodev assignment 2>/dev/null | grep -q -i -E "cryptodev|resource|0000:"; then
+      vppctl set crypto async dispatch mode adaptive >/dev/null 2>&1 || true
+      vppctl set ipsec async mode on >/dev/null 2>&1 || log "WARN: set ipsec async mode on failed"
+      engine="hardware: dpdk_cryptodev on ${CRYPTO_PCI} (async)"
+    elif [ "${mode}" = qat ]; then
+      why=" (QAT requested but no crypto device came up in DPDK; see ${LOGDIR}/vpp.log)"
+    fi
+  fi
+  if [ -z "${engine}" ] && [ "${mode}" != software ] && grep -qw aes /proc/cpuinfo; then
+    vppctl set ipsec async mode off >/dev/null 2>&1 || true
+    vppctl set crypto handler all native >/dev/null 2>&1 || log "WARN: set crypto handler native failed"
+    local vaes=""
+    if grep -qw vaes /proc/cpuinfo; then vaes="VAES, "; fi
+    engine="CPU: native engine (${vaes}AES-NI)"
+  fi
+  if [ -z "${engine}" ]; then
+    vppctl set ipsec async mode off >/dev/null 2>&1 || true
+    vppctl set crypto handler all openssl >/dev/null 2>&1 || log "WARN: set crypto handler openssl failed"
+    engine="software: OpenSSL"
+  fi
+  echo "${engine}${why}" > "${STATE}/crypto"
+  log "IPsec/ESP crypto: ${engine}${why}"
+}
+
+has_msix() {
+  local f="/sys/bus/pci/devices/$1/config" ptr id i=0
+  [ -r "${f}" ] || return 1
+  ptr="$(od -An -tu1 -j52 -N1 "${f}" | tr -d ' ')"
+  while [ "${ptr:-0}" -ge 64 ] && [ "${i}" -lt 48 ]; do
+    id="$(od -An -tu1 -j"${ptr}" -N1 "${f}" | tr -d ' ')"
+    [ "${id}" = 17 ] && return 0
+    ptr="$(od -An -tu1 -j$((ptr + 1)) -N1 "${f}" | tr -d ' ')"
+    i=$((i + 1))
+  done
+  return 1
+}
+
+# record_caps NAME PCI: what DPDK (rte_eth_dev_info_get, as VPP prints it)
+# says the port can do, for the GUI's RX-queue limit: ${STATE}/caps/<pci>.
+record_caps() {
+  local hw max rss
+  hw="$(vppctl show hardware-interfaces detail "$1" 2>/dev/null)" || return 0
+  max="$(sed -n 's/^ *rx: queues [0-9]* (max \([0-9]*\)).*/\1/p' <<<"${hw}" | head -1)"
+  rss="$(sed -n 's/^ *rss avail: *//p' <<<"${hw}" | head -1)"
+  [ -n "${max}" ] || { log "WARN: no DPDK queue limits for $1"; return 0; }
+  mkdir -p "${STATE}/caps"
+  local irq=no
+  has_msix "$2" && irq=yes
+  printf 'max_rx_queues=%s\nrss=%s\nrx_interrupts=%s\n' "${max}" "${rss:-none}" "${irq}" > "${STATE}/caps/$2.tmp" && mv "${STATE}/caps/$2.tmp" "${STATE}/caps/$2"
+  log "DPDK caps $2: max rx queues ${max}, rss ${rss:-none}"
+}
+
+poststart() {
+  local i
+  for i in $(seq 1 120); do
+    [ -S "${RUN}/cli.sock" ] && vppctl show version >/dev/null 2>&1 && break
+    sleep 0.5
+  done
+  vppctl show version >/dev/null 2>&1 || die "VPP CLI not up after 60 s"
+  vppctl show interface "${PUB_NAME}" >/dev/null 2>&1 || die "VPP has no interface ${PUB_NAME} (DPDK did not take ${PUB_PCI}; see ${LOGDIR}/vpp.log)"
+
+  vppctl set interface mtu packet "${PUB_MTU}" "${PUB_NAME}" >/dev/null 2>&1 || true
+  vppctl set interface state "${PUB_NAME}" up
+  # linux-cp pairs are created after boot: creating them from startup-config
+  # crashes VPP 26.02 during early init (seen in EasySDWAN).
+  if ! vppctl show lcp | grep -q "${PUB_HOST_IF}"; then
+    vppctl lcp create "${PUB_NAME}" host-if "${PUB_HOST_IF}"
+  fi
+  for i in $(seq 1 20); do ip link show "${PUB_HOST_IF}" >/dev/null 2>&1 && break; sleep 0.25; done
+  ip link show "${PUB_HOST_IF}" >/dev/null 2>&1 || die "tap ${PUB_HOST_IF} did not appear"
+
+  # Host UDP to ports VPP does not own goes to the kernel (QUIC tunnel port,
+  # DNS replies, NTP, ...). Host TCP is punted already: VPP's TCP stack is off.
+  vppctl set punt ipv4 udp all >/dev/null 2>&1 || log "WARN: set punt ipv4 udp all failed"
+  vppctl set punt ipv6 udp all >/dev/null 2>&1 || true
+
+  # Kernel side: the public address and default route live on the tap;
+  # linux_nl copies them into VPP's FIB.
+  ip link set "${PUB_HOST_IF}" mtu "${PUB_MTU}" up
+  ip addr replace "${PUB_ADDR}" dev "${PUB_HOST_IF}"
+  if [ -n "${PUB_GW}" ]; then
+    local metric
+    metric="$(cat "${STATE}/pub.metric" 2>/dev/null || echo "${PUB_METRIC}")"
+    ip route replace default via "${PUB_GW}" dev "${PUB_HOST_IF}" metric "${metric}"
+  fi
+  pub_policy_route
+
+  # Make sure VPP has them even if a netlink message was missed.
+  sleep 1
+  local ip4="${PUB_ADDR%/*}"
+  vppctl show interface address "${PUB_NAME}" | grep -q "${ip4}/" ||
+    vppctl set interface ip address "${PUB_NAME}" "${PUB_ADDR}"
+  if [ -n "${PUB_GW}" ] && ! vppctl show ip fib 0.0.0.0/0 | grep -q "${PUB_GW}"; then
+    vppctl ip route add 0.0.0.0/0 via "${PUB_GW}" "${PUB_NAME}"
+  fi
+
+  if [ "${TLB_ENABLE_ON_PUB}" = yes ]; then
+    vppctl tunnellb enable "${PUB_NAME}" >/dev/null 2>&1 || log "WARN: tunnellb enable ${PUB_NAME} failed"
+  fi
+  record_caps "${PUB_NAME}" "${PUB_PCI}"
+  # Balanced CPU use with per-queue interrupts: adaptive RX (polls under
+  # load, sleeps on interrupts when idle) on every RX queue, the tap too.
+  if [ "${CPU_MODE:-balanced}" != performance ] && has_msix "${PUB_PCI}"; then
+    vppctl show interface rx-placement | awk '/queue/ {print $1}' | sort -u | while read -r ifn; do
+      vppctl set interface rx-mode "${ifn}" adaptive >/dev/null 2>&1 || log "WARN: adaptive RX on ${ifn} failed"
+    done
+    log "balanced CPU use: adaptive RX"
+  elif [ "${CPU_MODE:-balanced}" != performance ]; then
+    log "balanced CPU use: RX on the main thread, ${VPP_POLL_SLEEP_USEC:-100} us sleep between polls"
+  fi
+  apply_crypto
+  log "up: ${PUB_NAME} <-> ${PUB_HOST_IF} ${PUB_ADDR} gw ${PUB_GW:-none}"
+  "${SBIN}/tunnellb-fastpath" state running "VPP owns ${PUB_PCI}; host services via tap ${PUB_HOST_IF}; ESP crypto: $(cat "${STATE}/crypto" 2>/dev/null || echo '?')" || true
+}
+
+# Policy routing for the public address: whatever the main table's metrics
+# say (a management port may own the default route), traffic from PUB_ADDR
+# leaves through the tap and the public gateway, so replies to public
+# clients never go out of another port. Table/priority TLB_RT_TABLE.
+TLB_RT_TABLE="${TLB_RT_TABLE:-4097}"
+pub_policy_route() {
+  local ip4="${PUB_ADDR%/*}" net
+  [ -n "${PUB_GW}" ] || return 0
+  net="$(python3 -c "import ipaddress,sys; print(ipaddress.ip_interface(sys.argv[1]).network)" "${PUB_ADDR}" 2>/dev/null || true)"
+  [ -n "${net}" ] && ip route replace "${net}" dev "${PUB_HOST_IF}" table "${TLB_RT_TABLE}"
+  ip route replace default via "${PUB_GW}" dev "${PUB_HOST_IF}" table "${TLB_RT_TABLE}" &&
+    { ip rule show | grep -q "from ${ip4} lookup ${TLB_RT_TABLE}" || ip rule add from "${ip4}" lookup "${TLB_RT_TABLE}" priority "${TLB_RT_TABLE}"; } &&
+    log "policy route: from ${ip4} via ${PUB_GW} dev ${PUB_HOST_IF} (table ${TLB_RT_TABLE})" ||
+    log "WARN: policy route for ${ip4} failed"
+}
+
+pub_policy_route_remove() {
+  local ip4="${PUB_ADDR%/*}"
+  while ip rule show | grep -q "from ${ip4} lookup ${TLB_RT_TABLE}"; do
+    ip rule del from "${ip4}" lookup "${TLB_RT_TABLE}" 2>/dev/null || break
+  done
+  ip route flush table "${TLB_RT_TABLE}" 2>/dev/null || true
+}
+
+stoppost() {
+  pub_policy_route_remove
+  "${SBIN}/tunnellb-fastpath" state stopped "fast path stopped; ${PUB_PCI:-the port} is back with the kernel" || true
+  return_pub_siblings
+  # Give the public port back to the kernel so the host keeps its public IP
+  # (the network manager re-applies its own configuration).
+  local drv dev="/sys/bus/pci/devices/${PUB_PCI}" cur
+  [ -n "${PUB_PCI}" ] && [ -d "${dev}" ] || return 0
+  [ "$(cat "${STATE}/pub.pci" 2>/dev/null)" = "${PUB_PCI}" ] || { log "${PUB_PCI} was on a userspace driver before; left as it is"; return 0; }
+  drv="$(cat "${STATE}/pub.driver" 2>/dev/null || true)"
+  [ -n "${drv}" ] || { log "no saved kernel driver for ${PUB_PCI}"; return 0; }
+  cur="$(basename "$(readlink -f "${dev}/driver" 2>/dev/null)" 2>/dev/null || true)"
+  [ "${cur}" = "${drv}" ] && return 0
+  log "returning ${PUB_PCI} to ${drv}"
+  modprobe "${drv}" 2>/dev/null || true
+  python3 "${DPDK_PREFIX}/bin/dpdk-devbind.py" --bind="${drv}" "${PUB_PCI}" || log "WARN: rebind failed"
+}
+
+status() {
+  vppctl show interface
+  vppctl show interface address
+  vppctl show lcp
+  ip -br addr show "${PUB_HOST_IF}" 2>/dev/null || true
+  vppctl show tunnellb 2>/dev/null || true
+}
+
+[ "$(id -u)" -eq 0 ] || die "run as root"
+case "${1:-}" in
+  prestart) prestart ;;
+  poststart) poststart ;;
+  stoppost) stoppost ;;
+  status) status ;;
+  *) echo "usage: $0 prestart|poststart|stoppost|status"; exit 2 ;;
+esac

@@ -14,6 +14,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,9 +29,14 @@ const (
 	ConsistentHash    = "consistent-hash"
 	Random            = "random"
 	PowerOfTwo        = "p2c"
-	// IPPortModulo picks index (client IP + client port) % N among the N
-	// eligible instances of the service (tunnel up, healthy, not
-	// draining), in a stable order. key must be "ip:port".
+	// IPPortModulo picks index hash(source IP:port, destination IP:port)
+	// % N among the N eligible instances of the service (tunnel up,
+	// healthy, not draining), in a stable order. key is FlowKey(src, dst)
+	// or a bare "ip:port". The values are hashed (IPPortHash), not added:
+	// Linux clients use only even source ports for connect(), so a plain
+	// (IP + port) % N reached only half of the instances whenever N was
+	// even. It is per connection: every request of one HTTP keep-alive
+	// connection reaches the same instance.
 	IPPortModulo = "ip-port-modulo"
 )
 
@@ -81,7 +87,7 @@ func (b *Balancer) Pick(alg string, cands []*Backend, key string, slowStart time
 	w := func(c *Backend) float64 { return effWeight(c, slowStart, now) }
 	switch alg {
 	case IPPortModulo:
-		if v, ok := ipPortValue(key); ok {
+		if v, ok := IPPortHash(key); ok {
 			return cands[v%uint64(len(cands))]
 		}
 		return b.roundRobin(cands)
@@ -227,9 +233,28 @@ func effWeight(c *Backend, slowStart time.Duration, now time.Time) float64 {
 	return wt
 }
 
-// ipPortValue turns "ip:port" into the number IP + port (IPv4 as a 32-bit
-// integer; IPv6 folded to 64 bits).
-func ipPortValue(key string) (uint64, bool) {
+// FlowKey is the ip-port-modulo key of one connection: source and
+// destination IP:port.
+func FlowKey(src, dst string) string {
+	if dst == "" {
+		return src
+	}
+	return src + ">" + dst
+}
+
+// IPPortHash maps "ip:port" (or FlowKey "src>dst") to a well-mixed 64-bit value (IPv4 as a 32-bit
+// integer, IPv6 folded to 64 bits, then mixed with the port): the same pair
+// always gives the same value, and neighbouring or same-parity ports spread
+// evenly over any number of instances.
+func IPPortHash(key string) (uint64, bool) {
+	if src, dst, ok := strings.Cut(key, ">"); ok {
+		a, ok1 := IPPortHash(src)
+		b, ok2 := IPPortHash(dst)
+		if !ok1 || !ok2 {
+			return 0, false
+		}
+		return mix64(a ^ mix64(b+0x632be59bd9b4e019)), true
+	}
 	ap, err := netip.ParseAddrPort(key)
 	if err != nil {
 		return 0, false
@@ -243,7 +268,7 @@ func ipPortValue(key string) (uint64, bool) {
 		b := ip.As16()
 		v = binary.BigEndian.Uint64(b[:8]) ^ binary.BigEndian.Uint64(b[8:])
 	}
-	return v + uint64(ap.Port()), true
+	return mix64(v ^ mix64(uint64(ap.Port())+0x9e3779b97f4a7c15)), true
 }
 
 // mix64 is the splitmix64 finalizer; FNV alone leaves similar keys correlated.

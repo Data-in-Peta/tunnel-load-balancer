@@ -7,7 +7,7 @@ import { createRoot } from 'react-dom/client'
 import { BrowserRouter } from 'react-router-dom'
 import App from './App'
 import './styles.css'
-import './refresh.css'
+import '../../../common/gui/design.css'
 
 try {
   const t = localStorage.getItem('tlb-theme')
