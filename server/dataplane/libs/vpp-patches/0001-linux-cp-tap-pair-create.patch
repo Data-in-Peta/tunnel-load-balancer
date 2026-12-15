@@ -1,0 +1,62 @@
+linux-cp: pair_create fixes
+
+- tap_create_if may grow the sw/hw interface pools: re-fetch the phy's
+  sw/hw pointers after it, and treat a tap that was not created (error set
+  or no sw_if_index) as a failure.
+- mark the TAP's own ethernet interface STATUS_L3 (upstream marks only the
+  phy), so ethernet-input does not DMAC-filter what the host sends: unicast
+  from the SDWAN netns to a neighbour it just learned (DNS / TLS proxy
+  replies, ARP probes) was dropped as "l3 mac mismatch" until lcp_tap_mac
+  installed the MAC, and failed probes made linux-cp delete VPP's
+  neighbours.
+
+--- a/src/plugins/linux-cp/lcp_interface.c
++++ b/src/plugins/linux-cp/lcp_interface.c
+@@ -1046,14 +1046,18 @@
+ 
+       vm = vlib_get_main ();
+       tap_create_if (vm, &args);
+-      if (args.rv < 0)
++      if (args.rv < 0 || args.error || args.sw_if_index == ~0)
+ 	{
+-	  LCP_ITF_PAIR_ERR ("pair_create: could not create tap, retval:%d",
+-			    args.rv);
++	  LCP_ITF_PAIR_ERR ("pair_create: could not create tap, retval:%d %U",
++			    args.rv, format_clib_error, args.error);
+ 	  clib_error_free (args.error);
+-	  return args.rv;
++	  return args.rv < 0 ? args.rv : VNET_API_ERROR_INVALID_INTERFACE;
+ 	}
+ 
++      /* tap_create_if may grow the sw/hw interface pools */
++      sw = vnet_get_sw_interface (vnm, phy_sw_if_index);
++      hw = vnet_get_sup_hw_interface (vnm, phy_sw_if_index);
++
+       vnet_sw_interface_set_mtu (vnm, args.sw_if_index, host_sw_mtu_size);
+ 
+       /*
+@@ -1064,14 +1068,24 @@
+        */
+       if (host_if_type == LCP_ITF_HOST_TAP)
+ 	{
++	  vnet_hw_interface_t *tap_hw;
++
+ 	  ei = pool_elt_at_index (ethernet_main.interfaces, hw->hw_instance);
+ 	  ei->flags |= ETHERNET_INTERFACE_FLAG_STATUS_L3;
++	  /* the host sends to its neighbours' MACs: no DMAC check on the TAP */
++	  tap_hw = vnet_get_sup_hw_interface (vnm, args.sw_if_index);
++	  ei = pool_elt_at_index (ethernet_main.interfaces, tap_hw->hw_instance);
++	  ei->flags |= ETHERNET_INTERFACE_FLAG_STATUS_L3;
+ 	}
+ 
+       vif_index = tap_get_ifindex (vm, args.sw_if_index);
+       host_sw_if_index = args.sw_if_index;
+     }
+ 
++  /* creating the host side may have grown the sw/hw interface pools */
++  sw = vnet_get_sw_interface (vnm, phy_sw_if_index);
++  hw = vnet_get_sup_hw_interface (vnm, phy_sw_if_index);
++
+   if (!vif_index)
+     {
+       LCP_ITF_PAIR_INFO ("failed pair add (no vif index): {%U, %U, %s}",

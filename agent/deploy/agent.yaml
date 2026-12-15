@@ -1,0 +1,29 @@
+# Organization: Data in Peta
+# Author: Arpana Shrivastva
+# /etc/tunnellb/agent.yaml - TunnelLB agent. `tunnellb-agent enroll` (or the
+# agent GUI, Servers page) fills in servers; services can be edited here, with
+# `tunnellb-agent service add`, or in the GUI.
+
+# One tunnel per TunnelLB server; each server needs its own enrollment token
+# (it has its own CA). The older single `server: host:port` still works and
+# becomes the server named "default".
+servers:
+  - name: primary
+    address: tunnel.example.com:7443
+  # - name: dr                      # a second public entry point (HA) or a
+  #   address: tunnel2.example.com:7443   # separate public IP for some services
+  #   transport: tls                # per-server override of the default below
+transport: auto          # default: auto (QUIC, falls back to TLS/TCP) | quic | tls
+data_mode: encrypt       # encrypt | integrity | none (the server must allow it)
+state_dir: /var/lib/tunnellb-agent
+log_level: info
+
+# Only these local targets are ever dialled.
+services:
+  - name: web
+    target: 127.0.0.1:8080
+    # servers: [primary, dr]        # publish through these servers only; omitted = every server
+  # - name: ssh-admin
+  #   target: 127.0.0.1:22
+  #   servers: [primary]
+  #   health_report: true     # agent probes the target (service health_type: agent)

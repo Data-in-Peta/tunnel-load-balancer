@@ -1,0 +1,35 @@
+# Organization: Data in Peta
+# Author: Arpana Shrivastva
+[Unit]
+Description=TunnelLB agent (publishes local services through an outbound tunnel)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tunnellb-agent
+Group=tunnellb-agent
+ExecStart=/usr/local/bin/dip/tunnellb/tunnellb-agent run -config /etc/tunnellb/agent.yaml
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadWritePaths=/var/lib/tunnellb-agent /etc/tunnellb
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

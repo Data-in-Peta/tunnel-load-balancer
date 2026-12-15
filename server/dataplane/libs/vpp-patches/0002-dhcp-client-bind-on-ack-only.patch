@@ -1,0 +1,27 @@
+dhcp: client binds only on an ACK
+
+In the REQUEST state the client treated an OFFER like an ACK. With DISCOVER
+retransmitted every second, a burst of OFFERs (e.g. queued while the link
+came up) binds the address before the REQUEST is sent, so the server never
+records a lease and may give the address to another client. Ignore an OFFER
+while a REQUEST is pending; only an ACK grants the lease.
+
+---
+diff --git a/src/plugins/dhcp/client.c b/src/plugins/dhcp/client.c
+index efbedd6..844f9fc 100644
+--- a/src/plugins/dhcp/client.c
++++ b/src/plugins/dhcp/client.c
+@@ -410,6 +410,13 @@ dhcp_client_for_us (u32 bi, vlib_buffer_t * b,
+ 	  break;
+ 	}
+ 
++      /* Only an ACK grants the lease: an OFFER answering a retransmitted
++	 DISCOVER can land while the REQUEST is still pending, and binding on
++	 it leaves the server without a lease (it may hand the address out
++	 again). Keep the REQUEST retransmit timer running. */
++      if (c->state == DHCP_REQUEST && dhcp_message_type == DHCP_PACKET_OFFER)
++	break;
++
+       if (dhcp_message_type != DHCP_PACKET_ACK &&
+ 	  dhcp_message_type != DHCP_PACKET_OFFER)
+ 	{

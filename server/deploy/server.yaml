@@ -1,0 +1,71 @@
+# Organization: Data in Peta
+# Author: Arpana Shrivastva
+# /etc/tunnellb/server.yaml - TunnelLB server (static settings).
+# Clients, services, routes and users are managed with the `tunnellb` CLI
+# (stored in data_dir/tunnellb.db).
+
+data_dir: /var/lib/tunnellb
+org: Data in Peta
+log_level: info        # debug | info | warn | error
+log_format: json       # json | text
+
+# Names and IPs agents use to reach the tunnel port (server certificate SANs).
+public_names:
+  - 203.0.113.10
+  - tunnel.example.com
+
+tunnel:
+  listen: ":7443"          # TLS/TCP and QUIC/UDP on the same port
+  disable_quic: false
+  plain_listen: ""         # e.g. ":7444" to allow data mode "none"; empty = disabled
+  plain_advertise: ""      # host:port agents dial for plain data (default: server host + plain port)
+  heartbeat: 10s
+  client_cert_ttl: 720h
+  stream_open_timeout: 10s
+
+# Public side: every service endpoint gets its own public port (protocol +
+# port, chosen at the agent and approved in the GUI under Requests). There
+# are no shared HTTP/HTTPS listeners.
+gateway:
+  public_host: ""          # name users reach this server by (links, default certificate); default: public_names[0]
+  max_conns_per_ip: 0      # 0 = unlimited
+  conn_rate_per_ip: 0      # new connections per second per IP, 0 = unlimited
+  conn_burst_per_ip: 50
+  max_request_header_bytes: 1048576
+  tcp_port_min: 1          # service endpoints may only use public ports in this range
+  tcp_port_max: 65535
+
+api:
+  listen: "0.0.0.0:22222"  # management API + web GUI (HTTPS). Restrict with `iprule add -scope api`
+  metrics_listen: ""       # e.g. "127.0.0.1:7901" for an unauthenticated Prometheus endpoint
+  session_ttl: 12h
+
+limits:
+  max_clients: 10000
+  max_streams_per_tunnel: 100000   # concurrent proxied connections per agent tunnel
+
+audit:
+  retention_days: 365
+
+node: ""                 # name of this gateway in log records (default: host name)
+health_sample: 10s       # server-health sampling interval
+
+# LOG-DB: every transaction (success and failure), the audit trail, server
+# health and instance health changes.
+#   mode: clickhouse - ClickHouse tables (server/deploy/setup_logdb.sh creates the
+#                      database, a least-privilege user and the password file)
+#   mode: csv        - CSV files, one per partition per table:
+#                      <dir>/<table>/<table>-<YYYYMMDD|YYYYMM>.csv
+#   mode: off        - nothing recorded; audit trail stays in SQLite
+#   empty            - clickhouse when url is set, otherwise csv
+log_db:
+  mode: ""
+  dir: ""                # csv: default <data_dir>/logs
+  url: ""                # clickhouse: e.g. http://127.0.0.1:8123
+  database: dip_tunnellb
+  user: tunnellb
+  password_file: /etc/tunnellb/logdb.password
+  transactions_days: 90
+  audit_days: 365
+  health_days: 30
+  max_queue: 200000      # records held in memory while ClickHouse is unreachable

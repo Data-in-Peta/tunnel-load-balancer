@@ -1,0 +1,68 @@
+# Pending change log (git_push.sh turns it into the commit message)
+CHANGELOG.pending.md
+
+# Go build output
+/bin/
+/dist/
+*.test
+*.out
+coverage.*
+
+# GUI (React/TypeScript)
+node_modules/
+server/gui/dist/*
+!server/gui/dist/.keep
+agent/gui/dist/*
+!agent/gui/dist/.keep
+server/gui/.vite/
+*.tsbuildinfo
+
+# Local state, databases, secrets
+public-server-details.txt
+*-server-details.txt
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.pem
+*.key
+!server/dataplane/libs/firmware/**
+.env
+.env.*
+
+# Data-plane builds (sources in server/dataplane/libs are tracked; extracted trees are not)
+server/dataplane/libs/dpdk-stable-*/
+server/dataplane/libs/vpp-*/
+!server/dataplane/libs/vpp-patches/
+build/output/
+*.so
+*.o
+
+# Logs and runtime
+*.log
+*.pid
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+
+# Runtime state of a locally run agent/server (never commit identities or logs)
+gui.token
+gui-admin.json
+gui.crt
+status.json
+*.sock
+/logs/
+/data/
+*.csv
+.vite/
+agent/gui/.vite/
+server/gui/.vite/
+
+# Deployment-specific reviews and notes stay local (never published)
+docs/private/
+__pycache__/
+*.pyc

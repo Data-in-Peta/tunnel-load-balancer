@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Data in Peta">
+  <rect width="64" height="64" rx="15" fill="#312E81"/>
+  <path fill="#FFFFFF" fill-rule="evenodd" d="M13 12h18.5C43.6 12 52 20.4 52 32s-8.4 20-20.5 20H13zm8.5 8v24h9.6c7.5 0 12.4-4.8 12.4-12s-4.9-12-12.4-12z"/>
+  <path fill="#FFFFFF" fill-rule="evenodd" d="M25.5 24.5h7c4 0 6.5 2.4 6.5 5.9s-2.5 5.9-6.5 5.9h-2.8v5.2h-4.2zm4.2 3.6v4.6h2.6c1.7 0 2.7-.9 2.7-2.3s-1-2.3-2.7-2.3z"/>
+</svg>
